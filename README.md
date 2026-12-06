@@ -96,8 +96,6 @@ Hover over the bottom edge of the window to see the status bar and this key list
   clipboard. Terminal windows are refused so a running command is not interrupted.
   · 캡처는 클릭한 창에 Ctrl+A / Ctrl+C를 보내는 방식이라 클립보드 내용이 바뀝니다.
   실행 중인 명령이 끊기지 않도록 터미널 창은 거부합니다.
-- Works with [ebch](https://github.com/Otrona/ebch): `ebch book.epub 3 -x` extracts a
-  chapter and opens it in `txm`. · `ebch`로 뽑은 챕터를 바로 `txm`으로 열 수 있습니다.
 
 ## License
 
