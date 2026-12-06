@@ -1,0 +1,1310 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gtk, Gdk, GLib, Pango
+
+BASE_LINES = 5                  # 창 높이 고정 기준 줄 수 (기본 크기에서 정확히 5줄)
+DEFAULT_OVERLAP = 1             # 기본 겹침 줄 수 (1 또는 0)
+DEFAULT_FONT_SIZE = 26          # 기본 글자 크기 (pt)
+FONT_STEP = 2                   # +/- 글자 크기 증감 단위 (pt)
+MIN_FONT_SIZE = 12
+MAX_FONT_SIZE = 72
+DEFAULT_CONTENT_WIDTH = 1280    # 기본 가로 폭 (px)
+DEFAULT_CORNER = "tl"           # 기본 위치: 좌상단 (tl, tr, bl, br)
+VERTICAL_MARGIN = 30            # 상·하단 동일 여백 (px)
+HORIZONTAL_MARGIN = 32          # 좌·우 여백 (px)
+BOTTOM_HOVER_ZONE = 56          # 하단 상태바·단축키가 나타나는 호버 영역 (px)
+FONT_FAMILY = "Noto Serif, Noto Serif CJK KR"
+MARGIN_X = 0
+MARGIN_Y = 0
+MAX_HISTORY = 30
+STATE_FILE = os.path.expanduser("~/.config/txm_state.json")
+HISTORY_FILE = os.path.expanduser("~/.config/txm_history.json")
+TEMP_DIR = os.path.expanduser("~/.cache/txm_temp")
+SOCK_FILE = os.path.expanduser("~/.cache/txm.sock")
+
+CORNER_NAMES = {
+    "tl": "좌상단",
+    "tr": "우상단",
+    "bl": "좌하단",
+    "br": "우하단",
+}
+
+ALL_SHORTCUTS_TEXT = (
+    "이동: Space/→/↓ 다음 · ←/↑/BS 이전   |   "
+    "위치: 1 좌상 · 2 우상 · 3 좌하 · 4 우하   |   "
+    "문서: p(Ctrl+P) 새탭 · b 이전 · f 다음 · Tab 직전전환   |   "
+    "기능: h 숨기기 · o 겹침 · +/- 글자크기(창고정) · Ctrl+C 복사 · Ctrl+A 전체선택 · s(Ctrl+S) 저장 · q/Esc 닫기"
+)
+
+FIREFOX_CLASSES = ("firefox", "navigator", "librewolf", "waterfox", "zen")
+BROWSER_CLASSES = FIREFOX_CLASSES + (
+    "chromium", "google-chrome", "chrome", "brave", "vivaldi", "msedge", "opera"
+)
+TERMINAL_CLASSES = (
+    "terminal", "xterm", "urxvt", "kitty", "alacritty", "konsole",
+    "tilix", "terminator", "wezterm", "foot", "st-256color"
+)
+READER_ERROR_HINTS = (
+    "failed to load article from page",
+    "페이지에서 글을 불러오지 못했습니다",
+    "문서를 불러오지 못했습니다",
+)
+
+
+def send_ipc_command(cmd):
+    if not os.path.exists(SOCK_FILE):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(SOCK_FILE)
+            s.sendall(cmd.encode("utf-8"))
+        return True
+    except Exception:
+        return False
+
+
+def show_error_dialog(message):
+    dialog = Gtk.MessageDialog(
+        transient_for=None,
+        flags=0,
+        message_type=Gtk.MessageType.WARNING,
+        buttons=Gtk.ButtonsType.OK,
+        text="TXM 알림",
+    )
+    dialog.format_secondary_text(message)
+    dialog.set_keep_above(True)
+    dialog.run()
+    dialog.destroy()
+
+
+def load_all_states():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_file_state(file_key, offset, font_size, overlap):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        data = load_all_states()
+        data[file_key] = {
+            "offset": int(offset),
+            "font_size": int(font_size),
+            "overlap": int(overlap),
+        }
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def load_history():
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        valid = []
+        for item in data:
+            if isinstance(item, dict) and item.get("path") and os.path.isfile(item["path"]):
+                valid.append(
+                    {
+                        "path": os.path.abspath(os.path.realpath(item["path"])),
+                        "is_temp": bool(item.get("is_temp", False)),
+                        "suggested_name": str(
+                            item.get("suggested_name") or os.path.basename(item["path"])
+                        ),
+                    }
+                )
+        return valid[-MAX_HISTORY:]
+    except Exception:
+        return []
+
+
+def save_history(history):
+    try:
+        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(history[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def run_cmd(cmd, timeout=5):
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except Exception:
+        return None
+
+
+def parse_shell_kv(text):
+    result = {}
+    for line in (text or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            result[k.strip()] = v.strip()
+    return result
+
+
+def set_clipboard(text):
+    try:
+        p = subprocess.Popen(
+            ["xclip", "-i", "-selection", "clipboard"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        p.communicate(text.encode("utf-8"), timeout=2)
+    except Exception:
+        pass
+
+
+def get_clipboard():
+    res = run_cmd(["xclip", "-o", "-selection", "clipboard"], timeout=2)
+    if res and res.returncode == 0:
+        return res.stdout
+    return ""
+
+
+def send_keys(*keys, delay=0.12):
+    for k in keys:
+        run_cmd(["xdotool", "key", "--clearmodifiers", k], timeout=3)
+        time.sleep(delay)
+
+
+def clean_captured_text(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.split("\n")]
+    cleaned = "\n".join(lines).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def sanitize_filename(name):
+    name = re.sub(
+        r"\s*[—–-]\s*(Mozilla Firefox|Firefox|Google Chrome|Chromium|Brave).*$",
+        "",
+        name,
+        flags=re.I,
+    )
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" ._")
+    return name[:60] if name else "web_capture"
+
+
+def save_or_update_temp_file(source_key, title_hint, text):
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    key_hash = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:10]
+    slug = sanitize_filename(title_hint)
+
+    target_path = None
+    suffix = f"_{key_hash}.txt"
+    for fname in os.listdir(TEMP_DIR):
+        if fname.endswith(suffix):
+            target_path = os.path.join(TEMP_DIR, fname)
+            break
+
+    if not target_path:
+        target_path = os.path.join(TEMP_DIR, f"{slug}_{key_hash}.txt")
+
+    with open(target_path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+    return target_path, f"{slug}.txt"
+
+
+def copy_focused_browser_page():
+    send_keys("ctrl+f", delay=0.08)
+    send_keys("Escape", delay=0.12)
+    set_clipboard("")
+    time.sleep(0.05)
+    send_keys("ctrl+a", delay=0.16)
+    send_keys("ctrl+c", delay=0.25)
+    return clean_captured_text(get_clipboard())
+
+
+def get_browser_url():
+    set_clipboard("")
+    time.sleep(0.05)
+    send_keys("ctrl+l", delay=0.12)
+    send_keys("ctrl+c", delay=0.16)
+    return get_clipboard().strip()
+
+
+def capture_from_crosshair():
+    missing = [tool for tool in ("xdotool", "xclip") if not shutil.which(tool)]
+    if missing:
+        show_error_dialog(
+            f"필요한 도구가 설치되어 있지 않습니다: {', '.join(missing)}\n"
+            f"터미널에서 'sudo apt install xdotool xclip'을 실행해 주세요."
+        )
+        return None, None
+
+    sel = run_cmd(["xdotool", "selectwindow"], timeout=120)
+    if not sel or sel.returncode != 0 or not sel.stdout.strip():
+        return None, None
+
+    wid = sel.stdout.strip().splitlines()[0].strip()
+
+    mouse_res = run_cmd(["xdotool", "getmouselocation", "--shell"])
+    geom_res = run_cmd(["xdotool", "getwindowgeometry", "--shell", wid])
+    cls_res = run_cmd(["xdotool", "getwindowclassname", wid])
+    title_res = run_cmd(["xdotool", "getwindowname", wid])
+
+    mouse = parse_shell_kv(mouse_res.stdout if mouse_res else "")
+    geom = parse_shell_kv(geom_res.stdout if geom_res else "")
+    win_class = (cls_res.stdout.strip() if cls_res else "").lower()
+    win_title = title_res.stdout.strip() if title_res else "capture"
+
+    if any(t in win_class for t in TERMINAL_CLASSES):
+        show_error_dialog(
+            "터미널 창은 실행 중인 명령이 중단될 수 있어 자동 복사를 차단했습니다.\n"
+            "브라우저나 문서 창을 클릭하거나, 텍스트 파일 경로를 직접 지정해 실행해 주세요."
+        )
+        return None, None
+
+    run_cmd(["xdotool", "windowactivate", "--sync", wid], timeout=3)
+    time.sleep(0.18)
+
+    is_firefox = any(b in win_class for b in FIREFOX_CLASSES)
+    is_browser = any(b in win_class for b in BROWSER_CLASSES)
+
+    if is_browser:
+        try:
+            mx = int(mouse.get("X", 0))
+            my = int(mouse.get("Y", 0))
+            wy = int(geom.get("Y", 0))
+            rel_y = my - wy
+            if 0 <= rel_y <= 90:
+                run_cmd(
+                    ["xdotool", "mousemove", "--sync", str(mx), str(my), "click", "1"],
+                    timeout=3,
+                )
+                time.sleep(0.32)
+                title_res = run_cmd(["xdotool", "getwindowname", wid])
+                if title_res and title_res.stdout.strip():
+                    win_title = title_res.stdout.strip()
+        except Exception:
+            pass
+
+    source_key = f"{win_class}:{win_title}"
+    captured_text = ""
+
+    if is_firefox:
+        url = get_browser_url()
+        if url.startswith("about:reader?url="):
+            raw_url = urllib.parse.unquote(url.split("about:reader?url=", 1)[1])
+            source_key = f"url:{raw_url}"
+            captured_text = copy_focused_browser_page()
+        elif url.startswith(("http://", "https://")):
+            source_key = f"url:{url}"
+            send_keys("ctrl+f", delay=0.08)
+            send_keys("Escape", delay=0.10)
+            send_keys("ctrl+alt+r", delay=0.15)
+            time.sleep(1.0)
+
+            after_url = get_browser_url()
+            forced_reader = False
+
+            if not after_url.startswith("about:reader"):
+                reader_url = "about:reader?url=" + urllib.parse.quote(url, safe="")
+                set_clipboard(reader_url)
+                time.sleep(0.06)
+                send_keys("ctrl+v", delay=0.10)
+                send_keys("Return", delay=0.15)
+                time.sleep(1.3)
+                forced_reader = True
+
+            captured_text = copy_focused_browser_page()
+
+            lower_head = captured_text[:120].lower()
+            if forced_reader and (
+                not captured_text or any(h in lower_head for h in READER_ERROR_HINTS)
+            ):
+                send_keys("alt+Left", delay=0.20)
+                time.sleep(0.9)
+                captured_text = copy_focused_browser_page()
+        else:
+            captured_text = copy_focused_browser_page()
+
+    elif is_browser:
+        url = get_browser_url()
+        if url.startswith(("http://", "https://")):
+            source_key = f"url:{url}"
+        captured_text = copy_focused_browser_page()
+
+    else:
+        set_clipboard("")
+        time.sleep(0.05)
+        send_keys("ctrl+a", delay=0.16)
+        send_keys("ctrl+c", delay=0.25)
+        captured_text = clean_captured_text(get_clipboard())
+
+    if not captured_text:
+        show_error_dialog(
+            "선택한 창에서 텍스트를 가져오지 못했습니다.\n"
+            "페이지 로딩이 끝난 뒤 다시 시도해 주세요."
+        )
+        return None, None
+
+    final_title_res = run_cmd(["xdotool", "getwindowname", wid])
+    if final_title_res and final_title_res.stdout.strip():
+        win_title = final_title_res.stdout.strip()
+
+    return save_or_update_temp_file(source_key, win_title, captured_text)
+
+
+class TxtMagnifier(Gtk.Window):
+    def __init__(
+        self,
+        filepath,
+        width_arg=None,
+        no_overlap_arg=False,
+        reset_arg=False,
+        corner_arg=DEFAULT_CORNER,
+        is_temp=False,
+        suggested_name=None,
+    ):
+        super().__init__(title="TXM Magnifier")
+
+        docs_dir = os.path.expanduser("~/Documents")
+        self.last_save_dir = (
+            docs_dir if os.path.isdir(docs_dir) else os.path.expanduser("~")
+        )
+        self.font_size = DEFAULT_FONT_SIZE
+        self.overlap = DEFAULT_OVERLAP
+        self.lines_per_view = BASE_LINES
+        self.corner = corner_arg if corner_arg in CORNER_NAMES else DEFAULT_CORNER
+        self.file_key = ""
+        self.is_temp = False
+        self.suggested_name = ""
+        self.raw_text = ""
+        self.paragraphs = []
+        self._last_alloc_size = (0, 0)
+        self.is_iconified = False
+        self._ipc_sock = None
+        self._ipc_ino = None
+        self._ipc_running = False
+
+        self.history = load_history()
+        self.hist_pos = len(self.history) - 1
+        self.last_switched_entry = None
+
+        _, _, wa_w, _ = self.get_workarea()
+        max_w = max(480, wa_w - 96)
+        requested_w = width_arg if width_arg else DEFAULT_CONTENT_WIDTH
+        self.content_width = max(480, min(requested_w, max_w))
+
+        self.visual_lines = []
+        self.line_offsets = []
+        self.index = 0
+        self.current_plain_text = ""
+        self.hover_bottom = False
+        self.flash_active = False
+        self.flash_msg = ""
+        self._notice_timer_id = None
+
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(False)
+        self.set_gravity(Gdk.Gravity.NORTH_WEST)
+
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        frame.set_name("popup-frame")
+        self.add(frame)
+
+        overlay = Gtk.Overlay()
+        frame.pack_start(overlay, True, True, 0)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        text_box.set_name("text-box")
+        overlay.add(text_box)
+
+        self.label = Gtk.Label()
+        self.label.set_xalign(0.0)
+        self.label.set_yalign(0.5)
+        self.label.set_line_wrap(False)
+        self.label.set_selectable(True)
+        self.label.set_can_focus(False)
+        self.label.set_name("mag-text")
+
+        self.fixed_box_height = self.compute_fixed_box_height()
+        self.label.set_size_request(self.content_width, self.fixed_box_height)
+
+        ext_policy = getattr(Gtk.PolicyType, "EXTERNAL", Gtk.PolicyType.NEVER)
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(ext_policy, ext_policy)
+        self.scroller.set_shadow_type(Gtk.ShadowType.NONE)
+        self.scroller.set_propagate_natural_width(False)
+        self.scroller.set_propagate_natural_height(False)
+        self.scroller.set_min_content_width(self.content_width)
+        self.scroller.set_min_content_height(self.fixed_box_height)
+        if hasattr(self.scroller, "set_max_content_width"):
+            self.scroller.set_max_content_width(self.content_width)
+        if hasattr(self.scroller, "set_max_content_height"):
+            self.scroller.set_max_content_height(self.fixed_box_height)
+        self.scroller.set_size_request(self.content_width, self.fixed_box_height)
+        self.scroller.set_can_focus(False)
+        self.scroller.set_name("text-scroller")
+        self.scroller.add(self.label)
+        self.scroller.connect("scroll-event", lambda w, e: True)
+        text_box.pack_start(self.scroller, True, True, 0)
+
+        viewport = self.scroller.get_child()
+        if viewport is not None:
+            viewport.set_can_focus(False)
+            viewport.set_name("text-viewport")
+            if isinstance(viewport, Gtk.Viewport):
+                viewport.set_shadow_type(Gtk.ShadowType.NONE)
+            viewport.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+            viewport.connect("motion-notify-event", self.on_pointer_motion)
+
+        self.revealer = Gtk.Revealer()
+        self.revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.revealer.set_transition_duration(120)
+        self.revealer.set_halign(Gtk.Align.FILL)
+        self.revealer.set_valign(Gtk.Align.END)
+        self.revealer.set_reveal_child(False)
+
+        status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        status_box.set_name("status-bar")
+
+        self.status = Gtk.Label()
+        self.status.set_xalign(0.0)
+        self.status.set_hexpand(True)
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status.set_can_focus(False)
+        self.status.set_name("mag-status")
+        status_box.pack_start(self.status, False, False, 0)
+
+        self.shortcuts_label = Gtk.Label(label=ALL_SHORTCUTS_TEXT)
+        self.shortcuts_label.set_xalign(0.0)
+        self.shortcuts_label.set_hexpand(True)
+        self.shortcuts_label.set_line_wrap(True)
+        self.shortcuts_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.shortcuts_label.set_can_focus(False)
+        self.shortcuts_label.set_no_show_all(True)
+        self.shortcuts_label.set_visible(False)
+        self.shortcuts_label.set_name("mag-shortcuts")
+        status_box.pack_start(self.shortcuts_label, False, False, 0)
+
+        self.revealer.add(status_box)
+
+        overlay.add_overlay(self.revealer)
+        overlay.set_overlay_pass_through(self.revealer, True)
+
+        self.css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        self.add_events(
+            Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
+        self.scroller.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+        self.label.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+        self.connect("motion-notify-event", self.on_pointer_motion)
+        self.scroller.connect("motion-notify-event", self.on_pointer_motion)
+        self.label.connect("motion-notify-event", self.on_pointer_motion)
+        self.connect("leave-notify-event", self.on_leave_notify)
+        self.connect("size-allocate", self.on_size_allocate)
+        self.connect("window-state-event", self.on_window_state)
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("destroy", self.on_destroy)
+
+        self.push_history_entry(filepath, is_temp, suggested_name)
+        self.load_file(
+            filepath,
+            is_temp=is_temp,
+            suggested_name=suggested_name,
+            no_overlap_arg=no_overlap_arg,
+            reset_arg=reset_arg,
+        )
+        self.start_ipc_server()
+
+    @property
+    def step(self):
+        return max(1, self.lines_per_view - self.overlap)
+
+    def start_ipc_server(self):
+        try:
+            os.makedirs(os.path.dirname(SOCK_FILE), exist_ok=True)
+            if os.path.exists(SOCK_FILE):
+                os.unlink(SOCK_FILE)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.bind(SOCK_FILE)
+            sock.listen(5)
+            sock.settimeout(0.5)
+            self._ipc_sock = sock
+            self._ipc_ino = os.stat(SOCK_FILE).st_ino
+            self._ipc_running = True
+
+            def _serve():
+                while self._ipc_running:
+                    try:
+                        conn, _ = sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        data = conn.recv(64).decode("utf-8", errors="ignore").strip()
+                        conn.close()
+                        if data:
+                            GLib.idle_add(self.handle_ipc_command, data)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_serve, daemon=True).start()
+        except Exception:
+            self._ipc_sock = None
+
+    def stop_ipc_server(self):
+        self._ipc_running = False
+        if self._ipc_sock:
+            try:
+                self._ipc_sock.close()
+            except Exception:
+                pass
+            self._ipc_sock = None
+        if self._ipc_ino is not None and os.path.exists(SOCK_FILE):
+            try:
+                if os.stat(SOCK_FILE).st_ino == self._ipc_ino:
+                    os.unlink(SOCK_FILE)
+            except Exception:
+                pass
+            self._ipc_ino = None
+
+    def handle_ipc_command(self, cmd):
+        if cmd == "toggle":
+            self.toggle_visibility()
+        elif cmd == "hide":
+            self.hide_popup()
+        elif cmd == "show":
+            self.restore_popup()
+        return False
+
+    def hide_popup(self):
+        self.save_state()
+        self.hover_bottom = False
+        self.flash_active = False
+        self.sync_status_visibility()
+        self.is_iconified = True
+        self.set_keep_above(False)
+        self.iconify()
+
+    def restore_popup(self):
+        self.is_iconified = False
+        self.show_all()
+        self.deiconify()
+        self.set_keep_above(True)
+        self.apply_position()
+        self.present()
+        try:
+            gdk_win = self.get_window()
+            if gdk_win and hasattr(gdk_win, "get_xid"):
+                xid = str(gdk_win.get_xid())
+                run_cmd(["xdotool", "windowactivate", xid], timeout=2)
+        except Exception:
+            pass
+        GLib.idle_add(self.apply_position)
+        GLib.idle_add(self.clear_selection)
+
+    def toggle_visibility(self):
+        if self.is_iconified or not self.get_visible():
+            self.restore_popup()
+        else:
+            self.hide_popup()
+
+    def on_window_state(self, widget, event):
+        was_iconified = self.is_iconified
+        now_iconified = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
+        self.is_iconified = now_iconified
+        if was_iconified and not now_iconified:
+            self.set_keep_above(True)
+            GLib.idle_add(self.apply_position)
+            GLib.idle_add(self.clear_selection)
+        return False
+
+    def measure_lines_height(self, font_size, line_count):
+        font_desc = Pango.FontDescription.from_string(f"{FONT_FAMILY} {font_size}")
+        sample = self.label.create_pango_layout("\n".join(["가Agyp"] * line_count))
+        sample.set_font_description(font_desc)
+        _, h = sample.get_pixel_size()
+        return h
+
+    def compute_fixed_box_height(self):
+        return self.measure_lines_height(DEFAULT_FONT_SIZE, BASE_LINES)
+
+    def single_line_fits(self, font_size):
+        return self.measure_lines_height(font_size, 1) <= self.fixed_box_height
+
+    def compute_fit_lines(self, font_size):
+        fit = 1
+        for n in range(1, 30):
+            if self.measure_lines_height(font_size, n) <= self.fixed_box_height:
+                fit = n
+            else:
+                break
+        return fit
+
+    def get_workarea(self):
+        display = Gdk.Display.get_default()
+        if display:
+            monitor = None
+            gdk_win = self.get_window()
+            if gdk_win:
+                monitor = display.get_monitor_at_window(gdk_win)
+            if not monitor:
+                monitor = display.get_primary_monitor() or display.get_monitor(0)
+            if monitor:
+                wa = monitor.get_workarea()
+                return wa.x, wa.y, wa.width, wa.height
+        return 0, 0, DEFAULT_CONTENT_WIDTH + 96, 800
+
+    def apply_position(self, size_override=None):
+        wx, wy, ww, wh = self.get_workarea()
+        if size_override:
+            win_w, win_h = size_override
+        else:
+            win_w, win_h = self.get_size()
+            if win_w <= 1 or win_h <= 1:
+                _, nat = self.get_preferred_size()
+                win_w, win_h = nat.width, nat.height
+
+        if self.corner == "tr":
+            x = wx + ww - win_w - MARGIN_X
+            y = wy + MARGIN_Y
+        elif self.corner == "bl":
+            x = wx + MARGIN_X
+            y = wy + wh - win_h - MARGIN_Y
+        elif self.corner == "br":
+            x = wx + ww - win_w - MARGIN_X
+            y = wy + wh - win_h - MARGIN_Y
+        else:
+            x = wx + MARGIN_X
+            y = wy + MARGIN_Y
+
+        x = max(wx, int(x))
+        y = max(wy, int(y))
+        self.move(x, y)
+        return False
+
+    def on_size_allocate(self, widget, allocation):
+        new_size = (allocation.width, allocation.height)
+        if new_size != self._last_alloc_size:
+            self._last_alloc_size = new_size
+            if self.get_visible() and not self.is_iconified:
+                self.apply_position(size_override=new_size)
+
+    def set_corner(self, corner):
+        if corner in CORNER_NAMES:
+            self.corner = corner
+            self.apply_position()
+            self.flash_status(f"위치: {CORNER_NAMES[corner]}", 1200)
+
+    def push_history_entry(self, filepath, is_temp, suggested_name):
+        abs_path = os.path.abspath(os.path.realpath(filepath))
+        entry = {
+            "path": abs_path,
+            "is_temp": bool(is_temp),
+            "suggested_name": suggested_name or os.path.basename(abs_path),
+        }
+
+        prev_entry = (
+            self.history[self.hist_pos]
+            if 0 <= self.hist_pos < len(self.history)
+            else None
+        )
+
+        if prev_entry and prev_entry["path"] == abs_path:
+            self.history[self.hist_pos] = entry
+            if self.last_switched_entry is None and self.hist_pos > 0:
+                self.last_switched_entry = self.history[self.hist_pos - 1]
+        else:
+            if 0 <= self.hist_pos < len(self.history):
+                self.history = self.history[: self.hist_pos + 1]
+            self.history.append(entry)
+            if len(self.history) > MAX_HISTORY:
+                self.history = self.history[-MAX_HISTORY:]
+            self.hist_pos = len(self.history) - 1
+            if prev_entry:
+                self.last_switched_entry = prev_entry
+            elif self.hist_pos > 0:
+                self.last_switched_entry = self.history[self.hist_pos - 1]
+
+        save_history(self.history)
+
+    def load_file(
+        self,
+        filepath,
+        is_temp=False,
+        suggested_name=None,
+        no_overlap_arg=False,
+        reset_arg=False,
+    ):
+        self.file_key = os.path.abspath(os.path.realpath(filepath))
+        self.is_temp = is_temp
+        self.suggested_name = suggested_name or os.path.basename(self.file_key)
+        self.set_title(f"TXM - {self.suggested_name}")
+
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            self.raw_text = f.read().replace("\r\n", "\n").replace("\r", "\n")
+
+        self.paragraphs = (
+            self.raw_text.split("\n") if self.raw_text else ["(빈 파일입니다)"]
+        )
+
+        saved = {} if reset_arg else load_all_states().get(self.file_key, {})
+        saved_font = int(saved.get("font_size", self.font_size))
+        saved_font = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, saved_font))
+        while saved_font > MIN_FONT_SIZE and not self.single_line_fits(saved_font):
+            saved_font -= FONT_STEP
+        self.font_size = saved_font
+
+        if no_overlap_arg:
+            self.overlap = 0
+        else:
+            self.overlap = int(saved.get("overlap", self.overlap))
+        initial_offset = 0 if reset_arg else int(saved.get("offset", 0))
+
+        self.apply_css()
+        self.rebuild_visual_lines(keep_char_offset=initial_offset)
+        self.update_view()
+
+    def switch_to_history_index(self, target_idx, label_prefix):
+        prev_entry = (
+            self.history[self.hist_pos]
+            if 0 <= self.hist_pos < len(self.history)
+            else None
+        )
+        entry = self.history[target_idx]
+        self.hist_pos = target_idx
+        if prev_entry and prev_entry["path"] != entry["path"]:
+            self.last_switched_entry = prev_entry
+
+        self.load_file(
+            entry["path"],
+            is_temp=entry["is_temp"],
+            suggested_name=entry["suggested_name"],
+            no_overlap_arg=False,
+            reset_arg=False,
+        )
+        self.flash_status(f"{label_prefix}: {entry['suggested_name']}", 1800)
+
+    def go_back(self):
+        self.save_state()
+        idx = self.hist_pos - 1
+        while idx >= 0:
+            cand = self.history[idx]
+            if os.path.isfile(cand["path"]) and cand["path"] != self.file_key:
+                self.switch_to_history_index(idx, "이전 문서")
+                return
+            idx -= 1
+        self.flash_status("이전 문서 없음", 1400)
+
+    def go_forward(self):
+        self.save_state()
+        idx = self.hist_pos + 1
+        while idx < len(self.history):
+            cand = self.history[idx]
+            if os.path.isfile(cand["path"]) and cand["path"] != self.file_key:
+                self.switch_to_history_index(idx, "다음 문서")
+                return
+            idx += 1
+        self.flash_status("다음 문서 없음", 1400)
+
+    def toggle_last_reading(self):
+        self.save_state()
+        target = self.last_switched_entry
+        if target and os.path.isfile(target["path"]) and target["path"] != self.file_key:
+            found_idx = None
+            for i in range(len(self.history) - 1, -1, -1):
+                if self.history[i]["path"] == target["path"]:
+                    found_idx = i
+                    break
+            if found_idx is None:
+                self.history.append(target)
+                if len(self.history) > MAX_HISTORY:
+                    self.history = self.history[-MAX_HISTORY:]
+                found_idx = len(self.history) - 1
+                save_history(self.history)
+            self.switch_to_history_index(found_idx, "문서 전환")
+        else:
+            self.go_back()
+
+    def pick_new_target(self):
+        self.save_state()
+        self.hover_bottom = False
+        self.sync_status_visibility()
+        self.hide()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        time.sleep(0.15)
+
+        new_file, new_suggested = capture_from_crosshair()
+
+        if new_file:
+            self.push_history_entry(new_file, True, new_suggested)
+            self.load_file(
+                new_file,
+                is_temp=True,
+                suggested_name=new_suggested,
+                no_overlap_arg=False,
+                reset_arg=False,
+            )
+
+        self.is_iconified = False
+        self.show_all()
+        self.set_keep_above(True)
+        self.apply_position()
+        self.present()
+        GLib.idle_add(self.apply_position)
+        GLib.idle_add(self.clear_selection)
+
+        if new_file:
+            self.flash_status(f"불러옴: {new_suggested}", 1800)
+
+    def apply_css(self):
+        css = f"""
+        window {{
+            background-color: #ffffff;
+        }}
+        #popup-frame {{
+            background-color: #ffffff;
+            border: 3px solid #222222;
+        }}
+        #text-box {{
+            background-color: #ffffff;
+            padding: {VERTICAL_MARGIN}px {HORIZONTAL_MARGIN}px;
+        }}
+        #text-scroller, #text-viewport {{
+            background-color: #ffffff;
+            border: none;
+            box-shadow: none;
+        }}
+        #mag-text {{
+            color: #000000;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: {self.font_size}pt;
+            font-weight: 400;
+            caret-color: transparent;
+        }}
+        #mag-text selection {{
+            background-color: #b3d4fc;
+            color: #000000;
+        }}
+        #status-bar {{
+            background-color: rgba(255, 255, 255, 0.96);
+            border-top: 1px solid #dddddd;
+            padding: 5px 16px 6px 16px;
+        }}
+        #mag-status {{
+            color: #333333;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 9.5pt;
+            font-weight: 600;
+        }}
+        #mag-shortcuts {{
+            color: #666666;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 9pt;
+        }}
+        """
+        self.css_provider.load_from_data(css.encode("utf-8"))
+
+    def rebuild_visual_lines(self, keep_char_offset=0):
+        font_desc = Pango.FontDescription.from_string(
+            f"{FONT_FAMILY} {self.font_size}"
+        )
+        wrap_width = (self.content_width - 16) * Pango.SCALE
+
+        self.lines_per_view = self.compute_fit_lines(self.font_size)
+
+        lines = []
+        offsets = []
+        cursor = 0
+
+        for para in self.paragraphs:
+            text = para.expandtabs(4)
+            if text == "":
+                lines.append("")
+                offsets.append(cursor)
+                cursor += 1
+                continue
+
+            layout = self.label.create_pango_layout(text)
+            layout.set_font_description(font_desc)
+            layout.set_width(wrap_width)
+            layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+
+            encoded = text.encode("utf-8")
+            for i in range(layout.get_line_count()):
+                pango_line = layout.get_line_readonly(i)
+                start = pango_line.start_index
+                end = start + pango_line.length
+                segment = encoded[start:end].decode("utf-8", errors="replace").rstrip("\r\n")
+                char_start = len(encoded[:start].decode("utf-8", errors="replace"))
+                lines.append(segment)
+                offsets.append(cursor + char_start)
+
+            cursor += len(text) + 1
+
+        if not lines:
+            lines = ["(빈 파일입니다)"]
+            offsets = [0]
+
+        self.visual_lines = lines
+        self.line_offsets = offsets
+
+        new_idx = 0
+        for idx, off in enumerate(self.line_offsets):
+            if off <= keep_char_offset:
+                new_idx = idx
+            else:
+                break
+        self.index = min(new_idx, max(0, len(self.visual_lines) - 1))
+
+    def save_state(self):
+        if self.file_key and self.line_offsets:
+            offset = self.line_offsets[self.index]
+            save_file_state(self.file_key, offset, self.font_size, self.overlap)
+
+    def refresh_status(self):
+        start_line = self.index + 1
+        end_line = min(self.index + self.lines_per_view, len(self.visual_lines))
+        total = len(self.visual_lines)
+        ov_text = "겹침:1" if self.overlap else "겹침:없음"
+        temp_tag = "[임시] " if self.is_temp else ""
+        notice = f"   [{self.flash_msg}]" if self.flash_msg else ""
+        self.status.set_text(
+            f"{temp_tag}{self.suggested_name}  ·  {start_line}–{end_line} / {total}줄 "
+            f"({self.font_size}pt · {ov_text} · {CORNER_NAMES[self.corner]}){notice}"
+        )
+
+    def sync_status_visibility(self):
+        self.shortcuts_label.set_visible(self.hover_bottom)
+        self.revealer.set_reveal_child(self.hover_bottom or self.flash_active)
+
+    def flash_status(self, msg="", duration_ms=1500):
+        if self._notice_timer_id is not None:
+            GLib.source_remove(self._notice_timer_id)
+        self.flash_msg = msg
+        self.flash_active = True
+        self.refresh_status()
+        self.sync_status_visibility()
+
+        def _clear():
+            self.flash_msg = ""
+            self.flash_active = False
+            self._notice_timer_id = None
+            self.refresh_status()
+            self.sync_status_visibility()
+            return False
+
+        self._notice_timer_id = GLib.timeout_add(duration_ms, _clear)
+
+    def on_pointer_motion(self, widget, event):
+        _, win_y = self.get_position()
+        win_h = self.get_allocated_height()
+        is_bottom = (event.y_root - win_y) >= (win_h - BOTTOM_HOVER_ZONE)
+        if is_bottom != self.hover_bottom:
+            self.hover_bottom = is_bottom
+            self.sync_status_visibility()
+        return False
+
+    def on_leave_notify(self, widget, event):
+        if event.detail != Gdk.NotifyType.INFERIOR:
+            if self.hover_bottom:
+                self.hover_bottom = False
+                self.sync_status_visibility()
+        return False
+
+    def clear_selection(self):
+        self.label.select_region(0, 0)
+        self.set_focus(None)
+        self.scroller.get_vadjustment().set_value(0)
+        self.scroller.get_hadjustment().set_value(0)
+        return False
+
+    def update_view(self):
+        chunk = self.visual_lines[self.index : self.index + self.lines_per_view]
+        self.current_plain_text = "\n".join(chunk)
+        padded = chunk + [""] * (self.lines_per_view - len(chunk))
+        display_lines = [line if line != "" else "\u00A0" for line in padded]
+        self.label.set_text("\n".join(display_lines))
+        GLib.idle_add(self.clear_selection)
+
+        self.refresh_status()
+        self.save_state()
+
+    def change_font_size(self, delta):
+        target = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, self.font_size + delta))
+        if target == self.font_size:
+            return
+        if delta > 0 and not self.single_line_fits(target):
+            return
+
+        current_off = self.line_offsets[self.index]
+        self.font_size = target
+        self.apply_css()
+        self.rebuild_visual_lines(keep_char_offset=current_off)
+        self.update_view()
+        self.flash_status(f"글자 크기: {self.font_size}pt ({self.lines_per_view}줄)", 1200)
+
+    def save_as_dialog(self):
+        self.set_keep_above(False)
+        dialog = Gtk.FileChooserDialog(
+            title="텍스트 파일 저장 (이름 변경 및 위치 선택)",
+            parent=self,
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dialog.add_buttons(
+            "취소", Gtk.ResponseType.CANCEL,
+            "저장", Gtk.ResponseType.OK,
+        )
+        dialog.set_do_overwrite_confirmation(True)
+        dialog.set_current_folder(self.last_save_dir)
+        dialog.set_current_name(self.suggested_name)
+
+        txt_filter = Gtk.FileFilter()
+        txt_filter.set_name("텍스트 파일 (*.txt)")
+        txt_filter.add_pattern("*.txt")
+        dialog.add_filter(txt_filter)
+
+        all_filter = Gtk.FileFilter()
+        all_filter.set_name("모든 파일")
+        all_filter.add_pattern("*")
+        dialog.add_filter(all_filter)
+
+        response = dialog.run()
+        saved_dest = None
+        if response == Gtk.ResponseType.OK:
+            saved_dest = dialog.get_filename()
+        dialog.destroy()
+
+        self.set_keep_above(True)
+        self.present()
+        GLib.idle_add(self.apply_position)
+        GLib.idle_add(self.clear_selection)
+
+        if saved_dest:
+            if not os.path.splitext(saved_dest)[1]:
+                saved_dest += ".txt"
+            try:
+                with open(saved_dest, "w", encoding="utf-8") as f:
+                    f.write(self.raw_text)
+                self.last_save_dir = os.path.dirname(saved_dest)
+                self.suggested_name = os.path.basename(saved_dest)
+                self.set_title(f"TXM - {self.suggested_name}")
+                self.file_key = os.path.abspath(os.path.realpath(saved_dest))
+                self.is_temp = False
+                if 0 <= self.hist_pos < len(self.history):
+                    self.history[self.hist_pos] = {
+                        "path": self.file_key,
+                        "is_temp": False,
+                        "suggested_name": self.suggested_name,
+                    }
+                    save_history(self.history)
+                self.save_state()
+                self.flash_status(f"저장됨: {self.suggested_name}", 2200)
+            except Exception as e:
+                show_error_dialog(f"파일 저장 중 오류가 발생했습니다:\n{e}")
+
+    def copy_text(self):
+        bounds = self.label.get_selection_bounds()
+        selected = ""
+        if len(bounds) == 3 and bounds[0]:
+            lo, hi = sorted((bounds[1], bounds[2]))
+            if lo != hi:
+                selected = self.label.get_text()[lo:hi]
+        elif len(bounds) == 2:
+            lo, hi = sorted((bounds[0], bounds[1]))
+            if lo != hi:
+                selected = self.label.get_text()[lo:hi]
+
+        if selected:
+            to_copy = selected.replace("\u00A0", "")
+            notice = "선택 복사됨"
+        else:
+            to_copy = self.current_plain_text
+            notice = "전체 복사됨"
+
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(to_copy, -1)
+        clipboard.store()
+        self.flash_status(notice)
+
+    def quit_app(self):
+        self.save_state()
+        self.stop_ipc_server()
+        Gtk.main_quit()
+
+    def on_destroy(self, widget):
+        self.save_state()
+        self.stop_ipc_server()
+        Gtk.main_quit()
+
+    def on_key_press(self, widget, event):
+        k = event.keyval
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+
+        if ctrl:
+            if k in (Gdk.KEY_c, Gdk.KEY_C):
+                self.copy_text()
+                return True
+            if k in (Gdk.KEY_a, Gdk.KEY_A):
+                self.label.select_region(0, -1)
+                return True
+            if k in (Gdk.KEY_s, Gdk.KEY_S):
+                self.save_as_dialog()
+                return True
+            if k in (Gdk.KEY_p, Gdk.KEY_P):
+                self.pick_new_target()
+                return True
+            if k in (Gdk.KEY_h, Gdk.KEY_H):
+                self.hide_popup()
+                return True
+            if k in (Gdk.KEY_q, Gdk.KEY_Q):
+                self.quit_app()
+                return True
+            return False
+
+        if k in (Gdk.KEY_Escape, Gdk.KEY_q, Gdk.KEY_Q):
+            self.quit_app()
+        elif k in (Gdk.KEY_h, Gdk.KEY_H):
+            self.hide_popup()
+        elif k in (Gdk.KEY_1, Gdk.KEY_KP_1):
+            self.set_corner("tl")
+        elif k in (Gdk.KEY_2, Gdk.KEY_KP_2):
+            self.set_corner("tr")
+        elif k in (Gdk.KEY_3, Gdk.KEY_KP_3):
+            self.set_corner("bl")
+        elif k in (Gdk.KEY_4, Gdk.KEY_KP_4):
+            self.set_corner("br")
+        elif k in (Gdk.KEY_p, Gdk.KEY_P):
+            self.pick_new_target()
+        elif k in (Gdk.KEY_b, Gdk.KEY_B):
+            self.go_back()
+        elif k in (Gdk.KEY_f, Gdk.KEY_F):
+            self.go_forward()
+        elif k in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+            self.toggle_last_reading()
+        elif k in (Gdk.KEY_s, Gdk.KEY_S):
+            self.save_as_dialog()
+        elif k in (Gdk.KEY_space, Gdk.KEY_Right, Gdk.KEY_Down):
+            if self.index + self.lines_per_view < len(self.visual_lines):
+                self.index += self.step
+                self.update_view()
+        elif k in (Gdk.KEY_Left, Gdk.KEY_BackSpace, Gdk.KEY_Up):
+            if self.index > 0:
+                self.index = max(0, self.index - self.step)
+                self.update_view()
+        elif k in (Gdk.KEY_o, Gdk.KEY_O):
+            self.overlap = 0 if self.overlap else 1
+            self.save_state()
+            self.flash_status()
+        elif k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.change_font_size(FONT_STEP)
+        elif k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.change_font_size(-FONT_STEP)
+
+        return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="고정 창 팝업 텍스트 확대기 + 웹 리더 캡처 (txm)")
+    parser.add_argument(
+        "file", nargs="?", default=None, help="열 텍스트 파일 경로 (생략 시 십자선 창 캡처 실행)"
+    )
+    parser.add_argument(
+        "-p", "--pick", action="store_true", help="십자선 모드로 브라우저/문서 창 클릭 캡처"
+    )
+    parser.add_argument(
+        "-t", "--toggle", action="store_true", help="실행 중인 팝업 숨기기/다시 띄우기 토글"
+    )
+    parser.add_argument(
+        "-n", "--no-overlap", action="store_true", help="페이지 전환 시 줄 겹침 없이 실행"
+    )
+    parser.add_argument(
+        "-w", "--width", type=int, default=None, help="텍스트 영역 가로 폭(px, 기본 1280)"
+    )
+    parser.add_argument(
+        "-l",
+        "--loc",
+        choices=("tl", "tr", "bl", "br"),
+        default=DEFAULT_CORNER,
+        help="초기 팝업 위치 (tl 좌상, tr 우상, bl 좌하, br 우하 / 기본 tl)",
+    )
+    parser.add_argument(
+        "-r", "--reset", action="store_true", help="저장된 마지막 위치를 무시하고 처음부터 열기"
+    )
+    args = parser.parse_args()
+
+    is_temp = False
+    suggested_name = None
+    target_file = args.file
+
+    if args.toggle:
+        if send_ipc_command("toggle"):
+            sys.exit(0)
+        # 실행 중인 팝업이 없으면 최근 읽던 문서를 바로 복원
+        hist = load_history()
+        if hist:
+            last = hist[-1]
+            target_file = last["path"]
+            is_temp = last["is_temp"]
+            suggested_name = last["suggested_name"]
+        else:
+            target_file, suggested_name = capture_from_crosshair()
+            if not target_file:
+                sys.exit(0)
+            is_temp = True
+    elif args.pick or target_file is None:
+        target_file, suggested_name = capture_from_crosshair()
+        if not target_file:
+            sys.exit(0)
+        is_temp = True
+
+    win = TxtMagnifier(
+        target_file,
+        width_arg=args.width,
+        no_overlap_arg=args.no_overlap,
+        reset_arg=args.reset,
+        corner_arg=args.loc,
+        is_temp=is_temp,
+        suggested_name=suggested_name,
+    )
+    win.show_all()
+    win.apply_position()
+    win.present()
+    GLib.idle_add(win.apply_position)
+    GLib.idle_add(win.clear_selection)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
