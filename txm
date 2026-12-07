@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+import gzip
 import hashlib
+import zlib
+import html
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -11,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -32,6 +37,11 @@ FONT_FAMILY = "Noto Serif, Noto Serif CJK KR"
 MARGIN_X = 0
 MARGIN_Y = 0
 MAX_HISTORY = 30
+MIN_AUTO_LOOKUP_CHARS = 1000    # 개인 메모 보호: 1,000자 미만은 자동 웹 검색 생략
+NETSHARE_PROXY_HOST = "192.168.49.1"
+NETSHARE_PROXY_PORT = 8282
+LOOKUP_TIMEOUT = 12.0
+
 STATE_FILE = os.path.expanduser("~/.config/txm_state.json")
 HISTORY_FILE = os.path.expanduser("~/.config/txm_history.json")
 TEMP_DIR = os.path.expanduser("~/.cache/txm_temp")
@@ -44,14 +54,29 @@ CORNER_NAMES = {
     "br": "우하단",
 }
 
+SOURCE_LABELS = {
+    "local": "로컬 문서 헤더 (오프라인)",
+    "openlibrary": "Open Library 본문 검색",
+    "googlebooks": "Google Books 본문 검색",
+    "skipped_short": f"자동 검색 생략 ({MIN_AUTO_LOOKUP_CHARS:,}자 미만 보호)",
+    "skipped_flag": "자동 검색 생략 (--no-lookup)",
+    "selected": "후보 목록에서 선택 (고정)",
+    "openlibrary_catalog": "Open Library 키워드 후보",
+    "candidates": "후보 목록 (선택 대기)",
+    "page": "캡처 페이지 본문 자동 추출",
+    "page_source": "웹 페이지 소스(HTML) 자동 추출",
+    "skipped_nonbook": "웹·비도서 문서 (도서 DB 검색 생략)",
+    "none": "일치하는 도서 정보 없음",
+}
+
 ALL_SHORTCUTS_TEXT = (
     "이동: Space/→/↓ 다음 · ←/↑/BS 이전   |   "
     "위치: 1 좌상 · 2 우상 · 3 좌하 · 4 우하   |   "
-    "문서: p(Ctrl+P) 새탭 · b 이전 · f 다음 · Tab 직전전환   |   "
-    "기능: h 숨기기 · o 겹침 · +/- 글자크기(창고정) · Ctrl+C 복사 · Ctrl+A 전체선택 · s(Ctrl+S) 저장 · q/Esc 닫기"
+    "문서: p 새탭 · b 이전 · f 다음 · Tab 전환 · i 상세정보 · r 재검색 · m 기록관리   |   "
+    "기능: h 숨김 · o 겹침 · +/- 크기 · Ctrl+C 복사 · s 저장 · q/Esc 닫기"
 )
 
-FIREFOX_CLASSES = ("firefox", "navigator", "librewolf", "waterfox", "zen")
+FIREFOX_CLASSES = ("firefox", "navigator", "librewolf", "waterfox", "zen", "floorp")
 BROWSER_CLASSES = FIREFOX_CLASSES + (
     "chromium", "google-chrome", "chrome", "brave", "vivaldi", "msedge", "opera"
 )
@@ -102,17 +127,43 @@ def load_all_states():
         return {}
 
 
-def save_file_state(file_key, offset, font_size, overlap):
+def save_file_state(file_key, offset=None, font_size=None, overlap=None, meta=None):
     try:
         os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
         data = load_all_states()
-        data[file_key] = {
-            "offset": int(offset),
-            "font_size": int(font_size),
-            "overlap": int(overlap),
-        }
+        entry = data.get(file_key, {})
+        if not isinstance(entry, dict):
+            entry = {}
+        if offset is not None:
+            entry["offset"] = int(offset)
+        if font_size is not None:
+            entry["font_size"] = int(font_size)
+        if overlap is not None:
+            entry["overlap"] = int(overlap)
+        if meta is not None:
+            entry["meta"] = meta
+        data[file_key] = entry
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def delete_file_states(file_keys):
+    keys = {os.path.abspath(os.path.realpath(k)) for k in file_keys if k}
+    if not keys:
+        return
+    try:
+        data = load_all_states()
+        changed = False
+        for k in keys:
+            if k in data:
+                del data[k]
+                changed = True
+        if changed:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -123,22 +174,27 @@ def load_history():
             data = json.load(f)
         if not isinstance(data, list):
             return []
-        valid = []
-        for item in data:
+        dedup = []
+        seen = set()
+        for item in reversed(data):
             if isinstance(item, dict) and item.get("path") and os.path.isfile(item["path"]):
-                valid.append(
+                abs_p = os.path.abspath(os.path.realpath(item["path"]))
+                if abs_p in seen:
+                    continue
+                seen.add(abs_p)
+                dedup.append(
                     {
-                        "path": os.path.abspath(os.path.realpath(item["path"])),
+                        "path": abs_p,
                         "is_temp": bool(item.get("is_temp", False)),
                         "suggested_name": str(
-                            item.get("suggested_name") or os.path.basename(item["path"])
+                            item.get("suggested_name") or os.path.basename(abs_p)
                         ),
                     }
                 )
-        return valid[-MAX_HISTORY:]
+        dedup.reverse()
+        return dedup[-MAX_HISTORY:]
     except Exception:
         return []
-
 
 def save_history(history):
     try:
@@ -201,21 +257,22 @@ def clean_captured_text(text):
     return cleaned
 
 
-def sanitize_filename(name):
+def sanitize_filename(name, max_len=65):
     name = re.sub(
         r"\s*[—–-]\s*(Mozilla Firefox|Firefox|Google Chrome|Chromium|Brave).*$",
         "",
-        name,
+        name or "",
         flags=re.I,
     )
     name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" ._")
-    return name[:60] if name else "web_capture"
+    name = re.sub(r"\s+", " ", name)
+    return name[:max_len].strip(" ._") if name else "web_capture"
 
 
 def save_or_update_temp_file(source_key, title_hint, text):
     os.makedirs(TEMP_DIR, exist_ok=True)
     key_hash = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:10]
-    slug = sanitize_filename(title_hint)
+    slug = sanitize_filename(title_hint, max_len=60)
 
     target_path = None
     suffix = f"_{key_hash}.txt"
@@ -244,14 +301,947 @@ def copy_focused_browser_page():
 
 
 def get_browser_url():
-    set_clipboard("")
-    time.sleep(0.05)
-    send_keys("ctrl+l", delay=0.12)
-    send_keys("ctrl+c", delay=0.16)
-    return get_clipboard().strip()
+    for _ in range(2):
+        set_clipboard("")
+        time.sleep(0.06)
+        send_keys("ctrl+l", delay=0.14)
+        send_keys("ctrl+c", delay=0.18)
+        val = get_clipboard().strip()
+        if val:
+            return val
+        time.sleep(0.15)
+    return ""
 
 
-def capture_from_crosshair():
+VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+}
+
+AUTHOR_STOP_WORDS = {
+    "author", "authors", "all authors", "contributor", "contributors",
+    "writer", "writers", "staff", "editorial", "editor", "editors",
+    "home", "about", "contact", "subscribe", "donate", "search",
+    "login", "log in", "sign in", "sign up", "register", "share",
+    "print", "email", "read more", "see more", "see all", "view more",
+    "view all", "show more", "learn more", "load more", "find out more",
+    "continue reading", "skip to content", "full bio", "read bio",
+    "view profile", "profile", "bio", "biography", "follow",
+    "topics", "articles", "essays", "books", "magazine", "podcast",
+    "archive", "menu", "more", "more articles", "all articles",
+    "all posts", "next", "previous", "back", "close", "open",
+    "transcript", "listen", "watch", "download", "unknown", "anonymous",
+}
+
+AUTHOR_NOISE_RE = re.compile(
+    r"^(?:see|view|read|show|load|learn|find|explore|discover|click|browse|"
+    r"watch|listen|get|go\s+to|back\s+to|more\s+(?:from|by|on|about)|all\s+(?:by|from|posts|articles))\b|"
+    r"^(?:photo(?:graph)?|image|illustration|artwork|credit|courtesy)\s*(?:by|credit|:)",
+    re.I,
+)
+
+SLUG_STOP_WORDS = {
+    "all", "index", "list", "archive", "page", "pages", "more", "search",
+    "staff", "editors", "editorial", "team", "admin", "guest", "anonymous",
+    "unknown", "feed", "rss", "contributors", "authors", "writers", "people",
+}
+
+BAD_CONTAINER_RE = re.compile(
+    r"(?:related|recommend|more-from|more-articles|sidebar|widget|comment|"
+    r"footer|nav|menu|promo|subscribe|newsletter|popular|trending|archive|"
+    r"teaser|recirc|further-reading|up-next)",
+    re.I,
+)
+
+AUTHOR_CLASS_RE = re.compile(r"(?:^|[-_\s])(author|byline|writer|contributor)(?:$|[-_\s])", re.I)
+AUTHOR_CLASS_EXCLUDE_RE = re.compile(
+    r"(?:bio|desc|description|about|image|img|photo|avatar|pic|icon|"
+    r"social|share|list|card|related|comment|footer|nav|count|date|time|role|title|more|cta|btn|button)",
+    re.I,
+)
+AUTHOR_HREF_RE = re.compile(
+    r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:authors?|writers?|contributors?|columnists?|people|staff|by|profile)/(?:[a-z]/)?([^/?#]+)/?$",
+    re.I,
+)
+TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s",
+}
+
+
+def strip_tracking_params(url):
+    if not url or not url.startswith(("http://", "https://")):
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        kept = [(k, v) for k, v in q if k.lower() not in TRACKING_PARAMS]
+        new_query = urllib.parse.urlencode(kept)
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, ""))
+    except Exception:
+        return url
+
+
+class HTMLPageMetaParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []  # (tag, is_skip, is_bad, is_article)
+        self.in_title = False
+        self.title_chunks = []
+        self.in_ldjson = False
+        self.ldjson_chunks = []
+        self.ldjson_blocks = []
+        self.meta = {}
+
+        self.in_h1 = False
+        self.h1_chunks = []
+        self.h1_candidates = []  # (in_article, text)
+
+        # 중첩된 태그(예: div.author 내부의 a[href="/contributors/..."])를 놓치지 않도록 스택으로 동시 캡처
+        self.captures = []  # list of [kind, tag, depth, in_article, chunks, char_len]
+        self.rel_authors = []
+        self.itemprop_authors = []
+        self.href_authors = []
+        self.href_slugs = []
+        self.class_authors = []
+
+    def _flags(self):
+        in_skip = any(x[1] for x in self.stack)
+        in_bad = any(x[2] for x in self.stack)
+        in_article = any(x[3] for x in self.stack)
+        return in_skip, in_bad, in_article
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs if k}
+
+        if t == "script":
+            stype = attr_map.get("type", "").lower()
+            if "ld+json" in stype:
+                self.in_ldjson = True
+                self.ldjson_chunks = []
+                return
+            self.stack.append((t, True, False, False))
+            return
+
+        if t == "title":
+            self.in_title = True
+            self.title_chunks = []
+            return
+
+        if t == "meta":
+            key = (
+                attr_map.get("property")
+                or attr_map.get("name")
+                or attr_map.get("itemprop")
+                or ""
+            ).lower()
+            content = attr_map.get("content", "")
+            if key and content:
+                self.meta.setdefault(key, []).append(content)
+            return
+
+        in_skip, in_bad, in_article = self._flags()
+        cls_id = f"{attr_map.get('class', '')} {attr_map.get('id', '')}".strip()
+        role = attr_map.get("role", "").lower()
+
+        is_skip = t in ("style", "noscript", "svg", "nav", "footer", "aside") or role in ("navigation", "complementary", "contentinfo")
+        is_bad = bool(cls_id and BAD_CONTAINER_RE.search(cls_id))
+        is_art = t in ("article", "main") or role == "main" or ("article" in cls_id.lower() and not is_bad)
+
+        if t not in VOID_HTML_TAGS:
+            self.stack.append((t, is_skip, is_bad, is_art))
+            in_skip = in_skip or is_skip
+            in_bad = in_bad or is_bad
+            in_article = in_article or is_art
+
+        if in_skip or in_bad:
+            return
+
+        if t == "h1" and not self.in_h1:
+            self.in_h1 = True
+            self.h1_chunks = []
+
+        if t not in VOID_HTML_TAGS and len(self.captures) < 8:
+            depth = len(self.stack)
+            rels = attr_map.get("rel", "").lower().split()
+            itemprop = attr_map.get("itemprop", "").lower()
+            href = attr_map.get("href", "")
+            href_m = AUTHOR_HREF_RE.search(urllib.parse.urlsplit(href).path or "") if (t == "a" and href) else None
+
+            if href_m:
+                self.href_slugs.append((in_article, href_m.group(1)))
+
+            if t == "a" and "author" in rels:
+                self.captures.append(["rel", t, depth, in_article, [], 0])
+            elif itemprop == "author":
+                self.captures.append(["itemprop", t, depth, in_article, [], 0])
+            elif href_m:
+                self.captures.append(["href", t, depth, in_article, [], 0])
+            elif t in ("span", "div", "p", "a", "address", "li") and cls_id:
+                if AUTHOR_CLASS_RE.search(cls_id) and not AUTHOR_CLASS_EXCLUDE_RE.search(cls_id):
+                    self.captures.append(["class", t, depth, in_article, [], 0])
+
+    def _finish_capture(self, cap):
+        kind, _, _, in_article, chunks, _ = cap
+        text = re.sub(r"\s+", " ", "".join(chunks)).strip()
+        if not text or len(text) > 120:
+            return
+        target_map = {
+            "rel": self.rel_authors,
+            "itemprop": self.itemprop_authors,
+            "href": self.href_authors,
+            "class": self.class_authors,
+        }
+        target_map[kind].append((in_article, text))
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "script" and self.in_ldjson:
+            self.in_ldjson = False
+            raw = "".join(self.ldjson_chunks).strip()
+            if raw:
+                self.ldjson_blocks.append(raw)
+            return
+
+        if t == "title" and self.in_title:
+            self.in_title = False
+            return
+
+        if t == "h1" and self.in_h1:
+            self.in_h1 = False
+            h1_text = _clean_meta_text("".join(self.h1_chunks))
+            if h1_text and len(h1_text) <= 220:
+                _, _, in_article = self._flags()
+                self.h1_candidates.append((in_article, h1_text))
+
+        if t not in VOID_HTML_TAGS:
+            for idx in range(len(self.stack) - 1, max(-1, len(self.stack) - 9), -1):
+                if self.stack[idx][0] == t:
+                    self.stack = self.stack[:idx]
+                    break
+
+        if self.captures:
+            cur_depth = len(self.stack)
+            remaining = []
+            for cap in self.captures:
+                if cur_depth < cap[2] or (t == cap[1] and cur_depth <= cap[2]):
+                    self._finish_capture(cap)
+                else:
+                    remaining.append(cap)
+            self.captures = remaining
+
+    def handle_data(self, data):
+        if self.in_ldjson:
+            self.ldjson_chunks.append(data)
+            return
+        if self.in_title:
+            self.title_chunks.append(data)
+            return
+        in_skip, in_bad, _ = self._flags()
+        if in_skip or in_bad:
+            return
+        if self.in_h1:
+            self.h1_chunks.append(data)
+        for cap in self.captures:
+            if cap[5] < 160:
+                cap[4].append(data)
+                cap[5] += len(data)
+
+
+def _clean_meta_text(text):
+    text = html.unescape(text or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_date_or_time_str(s):
+    if re.match(r"^\d+(?:\s*[–\-~]\s*\d+)?\s*(?:min(?:ute)?s?(?:\s+read)?|분(?:\s*소요)?)$", s, flags=re.I):
+        return True
+    if re.match(
+        r"^(?:\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{4})$",
+        s,
+        flags=re.I,
+    ):
+        return True
+    return False
+
+
+def _clean_author_name(raw, site_hints=()):
+    s = _clean_meta_text(raw)
+    if not s or re.match(r"^(?:https?://|www\.)", s, flags=re.I):
+        return ""
+    if AUTHOR_NOISE_RE.search(s):
+        return ""
+    s = re.sub(
+        r"^(?:by|written\s+by|author|posted\s+by|reviewed\s+by|interview\s+by|글|저자|기자|작성자|필자)\s*[:：]?\s+",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.split(
+        r"\s*[|·•]\s*|\s+[-—–]\s+(?:\d|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))|\s+\(\d{4}",
+        s,
+        flags=re.I,
+    )[0]
+    s = re.sub(
+        r"\s+(?:on\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}.*$",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = s.strip(" ,.;:-—–")
+    if not s or len(s) < 2 or len(s) > 65:
+        return ""
+    if any(ch in s for ch in ("@", "?", "!", "http://", "https://")):
+        return ""
+    if re.match(r"^\d+$", s) or _is_date_or_time_str(s):
+        return ""
+    low = s.lower()
+    if low in AUTHOR_STOP_WORDS or AUTHOR_NOISE_RE.search(s):
+        return ""
+    for sh in site_hints:
+        if sh and low == sh.lower():
+            return ""
+    if len(s.split()) > 6:
+        return ""
+    return s
+
+
+def _split_authors_list(raw_values, site_hints=()):
+    out = []
+    seen = set()
+    for val in raw_values:
+        if not val:
+            continue
+        parts = re.split(r"\s*[,;/]\s*|\s+and\s+|\s*&\s*", str(val))
+        for part in parts:
+            cleaned = _clean_author_name(part, site_hints=site_hints)
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                out.append(cleaned)
+    return out
+
+
+def _slugs_to_authors(slug_items, html_text="", site_hints=(), max_n=2):
+    ordered = sorted(slug_items, key=lambda x: x[0], reverse=True)
+    particles = {"de", "del", "della", "da", "di", "van", "von", "der", "den", "la", "le", "du"}
+    out = []
+    seen = set()
+
+    for _, raw_slug in ordered:
+        slug = urllib.parse.unquote(raw_slug or "").strip("/ ")
+        slug = re.sub(r"\.(?:html?|php|aspx?)$", "", slug, flags=re.I)
+        parts = [pt for pt in re.split(r"[-_+]+", slug) if pt]
+        if not (2 <= len(parts) <= 5):
+            continue
+        if any(re.search(r"\d", pt) or pt.lower() in SLUG_STOP_WORDS for pt in parts):
+            continue
+        if not all(re.match(r"^[A-Za-z가-힣]{1,24}$", pt) for pt in parts):
+            continue
+
+        # HTML 원문에 실제 표기된 대소문자·기호가 있으면 그대로 복원
+        candidate = ""
+        if html_text:
+            pat = r"\b" + r"[\s.'’\-]+".join(re.escape(pt) for pt in parts) + r"\b"
+            m = re.search(pat, html_text, flags=re.I)
+            if m:
+                candidate = _clean_meta_text(m.group(0))
+        if not candidate:
+            titled = []
+            for idx, pt in enumerate(parts):
+                if idx > 0 and pt.lower() in particles:
+                    titled.append(pt.lower())
+                else:
+                    titled.append(pt.capitalize())
+            candidate = " ".join(titled)
+
+        cleaned = _clean_author_name(candidate, site_hints=site_hints)
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            out.append(cleaned)
+            if len(out) >= max_n:
+                break
+    return out
+
+
+def _domain_from_url(url):
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+        return re.sub(r"^www\.", "", host)
+    except Exception:
+        return ""
+
+
+def _strip_site_suffix(title, site_name="", domain=""):
+    t = _clean_meta_text(title)
+    t = re.sub(
+        r"\s*[—–-]\s*(Mozilla Firefox|Firefox|LibreWolf|Waterfox|Google Chrome|Chromium|Brave|Vivaldi|Microsoft Edge|Opera).*$",
+        "",
+        t,
+        flags=re.I,
+    ).strip()
+
+    domain_root = domain.split(".")[0] if domain else ""
+    m = re.match(r"^(.{4,}?)\s+(?:\||—|–|-|·)\s+([^|—–-]{2,45})$", t)
+    if m:
+        left, right = m.group(1).strip(), m.group(2).strip()
+        r_low = right.lower()
+        matches_site = False
+        if site_name and (site_name.lower() in r_low or r_low in site_name.lower()):
+            matches_site = True
+        elif domain_root and len(domain_root) >= 3 and domain_root in r_low:
+            matches_site = True
+        elif not site_name and not re.match(r"^(?:chapter|part|section|\d+)\b", right, flags=re.I):
+            matches_site = True
+        if matches_site:
+            return left, right
+    return t, site_name
+
+
+def _parse_ldjson_metadata(blocks, site_hints=()):
+    id_map = {}
+    article_nodes = []
+    webpage_nodes = []
+    person_names = []
+    org_names = []
+
+    def collect(obj):
+        if isinstance(obj, list):
+            for it in obj:
+                collect(it)
+            return
+        if not isinstance(obj, dict):
+            return
+        if "@graph" in obj:
+            collect(obj["@graph"])
+
+        if isinstance(obj.get("@id"), str):
+            id_map[obj["@id"]] = obj
+
+        otype = obj.get("@type")
+        types = [x.lower() for x in (otype if isinstance(otype, list) else [otype]) if isinstance(x, str)]
+
+        if any(k in tp for tp in types for k in ("article", "posting", "essay", "book", "report", "creativework")):
+            article_nodes.append(obj)
+        elif any("webpage" in tp for tp in types):
+            webpage_nodes.append(obj)
+        elif any(tp == "person" for tp in types):
+            nm = _clean_meta_text(obj.get("name") or "")
+            if nm:
+                person_names.append(nm)
+        elif any(tp in ("organization", "newsmediaorganization", "publisher", "website") for tp in types):
+            nm = _clean_meta_text(obj.get("name") or "")
+            if nm:
+                org_names.append(nm)
+
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                collect(v)
+
+    for raw in blocks:
+        try:
+            collect(json.loads(raw))
+        except Exception:
+            continue
+
+    def resolve_names(val):
+        found = []
+        if isinstance(val, str):
+            if val in id_map and id_map[val].get("name"):
+                found.append(str(id_map[val]["name"]))
+            else:
+                found.append(val)
+        elif isinstance(val, dict):
+            if val.get("name"):
+                found.append(str(val["name"]))
+            elif isinstance(val.get("@id"), str) and val["@id"] in id_map:
+                ref = id_map[val["@id"]]
+                if ref.get("name"):
+                    found.append(str(ref["name"]))
+        elif isinstance(val, list):
+            for item in val:
+                found.extend(resolve_names(item))
+        return found
+
+    title = ""
+    authors = []
+    publisher = ""
+    year = ""
+
+    for node in article_nodes + webpage_nodes:
+        if not title:
+            cand = _clean_meta_text(node.get("headline") or node.get("name") or "")
+            if cand and len(cand) <= 220:
+                title = cand
+        if not authors:
+            raw_a = node.get("author") or node.get("creator")
+            if raw_a:
+                authors = _split_authors_list(resolve_names(raw_a), site_hints=site_hints)
+        if not publisher and node.get("publisher"):
+            pubs = resolve_names(node.get("publisher"))
+            if pubs:
+                publisher = _clean_meta_text(pubs[0])
+        if not year:
+            dp = str(node.get("datePublished") or node.get("dateCreated") or "")
+            ym = re.search(r"\b(19|20)\d{2}\b", dp)
+            if ym:
+                year = ym.group(0)
+
+    if not authors and person_names:
+        authors = _split_authors_list(person_names[:3], site_hints=site_hints)
+    if not publisher and org_names:
+        publisher = org_names[0]
+
+    return title, authors, publisher, year
+
+
+def fetch_url_html(page_url, timeout=6.0):
+    proxy_url = detect_proxy_url()
+    ua = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
+    err_note = ""
+
+    try:
+        if proxy_url:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+        else:
+            opener = urllib.request.build_opener()
+
+        req = urllib.request.Request(
+            page_url,
+            headers={
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9,ko-KR;q=0.8,ko;q=0.7",
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and "html" not in ctype and "xml" not in ctype and "text/" not in ctype:
+                return "", f"비HTML 응답({ctype})"
+            raw_bytes = resp.read(524288)
+            enc_hdr = (resp.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in enc_hdr:
+                raw_bytes = gzip.decompress(raw_bytes)
+            elif "deflate" in enc_hdr:
+                try:
+                    raw_bytes = zlib.decompress(raw_bytes)
+                except Exception:
+                    raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            charset = resp.headers.get_content_charset()
+            for enc in ([charset] if charset else []) + ["utf-8", "cp949"]:
+                try:
+                    return raw_bytes.decode(enc), "urllib"
+                except Exception:
+                    continue
+            return raw_bytes.decode("utf-8", errors="replace"), "urllib"
+    except Exception as e:
+        err_note = f"urllib:{e}"
+
+    if shutil.which("curl"):
+        cmd = [
+            "curl", "-fsSL", "--compressed",
+            "--max-time", str(int(timeout)),
+            "--max-filesize", "2097152",
+            "-A", ua,
+            "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "-H", "Accept-Language: en-US,en;q=0.9,ko-KR;q=0.8,ko;q=0.7",
+        ]
+        if proxy_url:
+            cmd.extend(["-x", proxy_url])
+        cmd.append(page_url)
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=timeout + 1.5, check=False)
+            if res.returncode == 0 and res.stdout:
+                return res.stdout.decode("utf-8", errors="replace"), "curl"
+            err_note += f" / curl_rc:{res.returncode}"
+        except Exception as e:
+            err_note += f" / curl:{e}"
+
+    return "", err_note
+
+
+def fetch_html_source_metadata(page_url, timeout=6.0):
+    if not page_url or not page_url.startswith(("http://", "https://")):
+        return {}
+
+    html_text, fetch_via = fetch_url_html(page_url, timeout=timeout)
+    if not html_text:
+        return {"fetch_error": fetch_via}
+
+    parser = HTMLPageMetaParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+
+    domain = _domain_from_url(page_url)
+
+    def first_meta(*keys):
+        for k in keys:
+            vals = parser.meta.get(k)
+            if vals:
+                for v in vals:
+                    c = _clean_meta_text(v)
+                    if c:
+                        return c
+        return ""
+
+    site_name = first_meta("og:site_name", "application-name", "dc.publisher", "publisher")
+    site_hints = tuple(x for x in (site_name, domain, domain.split(".")[0] if domain else "") if x)
+
+    ld_title, ld_authors, ld_pub, ld_year = _parse_ldjson_metadata(parser.ldjson_blocks, site_hints=site_hints)
+    publisher = site_name or ld_pub or domain
+
+    h1_sorted = sorted(parser.h1_candidates, key=lambda x: x[0], reverse=True)
+    h1_title = h1_sorted[0][1] if h1_sorted else ""
+
+    raw_strong = (
+        ld_title
+        or first_meta("citation_title", "og:title", "twitter:title", "dc.title", "dcterms.title", "parsely-title")
+        or h1_title
+    )
+    strong_title = ""
+    if raw_strong:
+        strong_title, inferred_site = _strip_site_suffix(raw_strong, site_name=publisher, domain=domain)
+        if inferred_site and not site_name and not ld_pub:
+            publisher = inferred_site
+
+    weak_title = ""
+    if not strong_title:
+        raw_t = _clean_meta_text("".join(parser.title_chunks))
+        weak_title, inferred_site = _strip_site_suffix(raw_t, site_name=publisher, domain=domain)
+        if inferred_site and not site_name and not ld_pub:
+            publisher = inferred_site
+
+    meta_author_vals = []
+    for k in (
+        "author", "citation_author", "dc.creator", "dcterms.creator",
+        "byl", "parsely-author", "sailthru.author", "cxenseparse:author",
+    ):
+        meta_author_vals.extend(parser.meta.get(k, []))
+
+    for idx_str in ("1", "2"):
+        lbl = first_meta(f"twitter:label{idx_str}").lower()
+        if any(w in lbl for w in ("written by", "author", "by", "저자", "작성")):
+            val = first_meta(f"twitter:data{idx_str}")
+            if val:
+                meta_author_vals.append(val)
+
+    for aa in parser.meta.get("article:author", []):
+        if not aa.lower().startswith(("http://", "https://")):
+            meta_author_vals.append(aa)
+
+    def pick_dom(items, max_n=3):
+        ordered = sorted(items, key=lambda x: x[0], reverse=True)
+        cleaned = _split_authors_list([x[1] for x in ordered], site_hints=site_hints)
+        return cleaned[:max_n]
+
+    author_channels = (
+        ("ld+json", ld_authors),
+        ("meta", _split_authors_list(meta_author_vals, site_hints=site_hints)),
+        ("rel_author", pick_dom(parser.rel_authors, max_n=3)),
+        ("itemprop_author", pick_dom(parser.itemprop_authors, max_n=3)),
+        ("href_text", pick_dom(parser.href_authors, max_n=2)),
+        ("class_text", pick_dom(parser.class_authors, max_n=2)),
+        ("href_slug", _slugs_to_authors(parser.href_slugs, html_text=html_text, site_hints=site_hints, max_n=2)),
+    )
+
+    authors = []
+    author_via = "none"
+    for ch_name, ch_vals in author_channels:
+        if ch_vals:
+            authors = ch_vals
+            author_via = ch_name
+            break
+
+    year = ld_year
+    if not year:
+        raw_date = first_meta(
+            "article:published_time", "citation_publication_date", "pubdate",
+            "publishdate", "dc.date", "dcterms.issued", "parsely-pub-date", "date",
+        )
+        ym = re.search(r"\b(19|20)\d{2}\b", raw_date)
+        if ym:
+            year = ym.group(0)
+
+    return {
+        "fetch_via": fetch_via,
+        "author_via": author_via,
+        "title_strong": strong_title,
+        "title_weak": weak_title,
+        "authors": authors,
+        "publisher": publisher,
+        "year": year,
+    }
+
+
+def extract_from_captured_page(captured_text, win_title, page_url=""):
+    domain = _domain_from_url(page_url)
+    win_base_title, win_site = _strip_site_suffix(win_title, domain=domain)
+    site_hints = tuple(x for x in (win_site, domain, domain.split(".")[0] if domain else "") if x)
+
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in captured_text.splitlines() if ln.strip()]
+
+    explicit_title = ""
+    explicit_authors = []
+    for ln in lines[:20]:
+        mt = re.match(r"^(?:title|제목)\s*[:：]\s*(.+)$", ln, flags=re.I)
+        if mt and not explicit_title:
+            explicit_title = mt.group(1).strip()
+        ma = re.match(r"^(?:author|authors|저자|지은이|글쓴이|작성자)\s*[:：]\s*(.+)$", ln, flags=re.I)
+        if ma and not explicit_authors:
+            explicit_authors = _split_authors_list([ma.group(1)], site_hints=site_hints)
+    if explicit_title and explicit_authors:
+        return {
+            "title": explicit_title,
+            "authors": explicit_authors,
+            "publisher": win_site or domain,
+            "year": "",
+        }
+
+    def is_domain_line(s):
+        return bool(re.match(r"^(?:https?://)?(?:www\.)?[a-z0-9.-]+\.[a-z]{2,10}(?:/\S*)?$", s, flags=re.I))
+
+    def is_read_time(s):
+        return bool(re.match(r"^\d+(?:\s*[–\-~]\s*\d+)?\s*(?:min(?:ute)?s?(?:\s+read)?|분(?:\s*소요)?)$", s, flags=re.I))
+
+    title = ""
+    title_idx = -1
+    if win_base_title:
+        wb_low = win_base_title.lower()
+        for idx, ln in enumerate(lines[:80]):
+            ln_low = ln.lower()
+            if ln_low == wb_low or (len(ln) >= 8 and (wb_low.startswith(ln_low) or ln_low.startswith(wb_low))):
+                title = ln
+                title_idx = idx
+                break
+
+    if title_idx == -1:
+        for idx, ln in enumerate(lines[:10]):
+            if is_domain_line(ln) or is_read_time(ln) or _is_date_or_time_str(ln):
+                continue
+            if ln.lower() in AUTHOR_STOP_WORDS or re.match(r"^(?:by|written\s+by)\b", ln, flags=re.I):
+                continue
+            if 4 <= len(ln) <= 200:
+                title = ln
+                title_idx = idx
+                break
+
+    if not title or (win_base_title and len(title) < 10 and len(win_base_title) > len(title)):
+        title = win_base_title or title
+
+    win_start = max(0, title_idx - 2) if title_idx != -1 else 0
+    win_end = min(len(lines), (title_idx + 15) if title_idx != -1 else 25)
+    near_lines = lines[win_start:win_end]
+
+    authors = []
+    year = ""
+    read_time_rel = -1
+    date_rel = -1
+    title_rel = (title_idx - win_start) if title_idx != -1 else -1
+
+    for i, ln in enumerate(near_lines):
+        if is_read_time(ln) and read_time_rel == -1:
+            read_time_rel = i
+        if _is_date_or_time_str(ln) and not is_read_time(ln) and date_rel == -1:
+            date_rel = i
+        if not year and (_is_date_or_time_str(ln) or len(ln) <= 45):
+            ym = re.search(r"\b(19|20)\d{2}\b", ln)
+            if ym:
+                year = ym.group(0)
+
+    for i, ln in enumerate(near_lines):
+        if re.match(r"^(?:by|written\s+by|author\s*[:：]?|posted\s+by)\s*$", ln, flags=re.I):
+            if i + 1 < len(near_lines):
+                authors = _split_authors_list([near_lines[i + 1]], site_hints=site_hints)
+                if authors:
+                    break
+        m_en = re.match(r"^(?:by|written\s+by|author\s*[:：]|posted\s+by)\s+(.+)$", ln, flags=re.I)
+        if m_en:
+            authors = _split_authors_list([m_en.group(1)], site_hints=site_hints)
+            if authors:
+                break
+        m_ko = re.match(r"^(?:저자|지은이|글쓴이|작성자|필자|글|기자)\s*[:：]\s*(.+)$", ln)
+        if m_ko:
+            authors = _split_authors_list([m_ko.group(1)], site_hints=site_hints)
+            if authors:
+                break
+        m_rep = re.search(r"([가-힣]{2,4})\s*(?:기자|특파원|논설위원|칼럼니스트|객원기자|선임기자|전문기자)", ln)
+        if m_rep and len(ln) <= 80:
+            authors = [m_rep.group(1)]
+            break
+
+    # 날짜 줄 바로 위의 이름 줄 인식 (예: "Susannah Black Roberts" -> "December 2, 2026")
+    if not authors and date_rel > 0:
+        cand_idx = date_rel - 1
+        if cand_idx != title_rel:
+            cand = near_lines[cand_idx]
+            if (
+                not is_domain_line(cand)
+                and not _is_date_or_time_str(cand)
+                and not cand.endswith((".", "?", "!"))
+                and 2 <= len(cand.split()) <= 5
+                and len(cand) <= 55
+            ):
+                authors = _split_authors_list([cand], site_hints=site_hints)
+
+    # Firefox 리더 뷰 패턴: 제목과 읽기 시간("X-Y minutes") 사이의 짧은 저자 줄
+    if not authors and title_rel != -1 and read_time_rel > title_rel + 1:
+        for i in range(title_rel + 1, min(read_time_rel, title_rel + 4)):
+            cand = near_lines[i]
+            if is_domain_line(cand) or _is_date_or_time_str(cand) or is_read_time(cand):
+                continue
+            if len(cand) <= 55 and not cand.endswith((".", "?", "!")) and len(cand.split()) <= 5:
+                cleaned = _split_authors_list([cand], site_hints=site_hints)
+                if cleaned:
+                    authors = cleaned
+                    break
+
+    if not authors and len(lines) > 15:
+        for ln in lines[-6:]:
+            m_rep = re.search(r"([가-힣]{2,4})\s*(?:기자|특파원|논설위원|칼럼니스트)", ln)
+            if m_rep and len(ln) <= 80:
+                authors = [m_rep.group(1)]
+                break
+
+    return {
+        "title": title,
+        "authors": authors,
+        "publisher": win_site or domain,
+        "year": year,
+    }
+
+
+def extract_page_and_source_metadata(captured_text, win_title, page_url="", allow_net=True):
+    clean_url = strip_tracking_params(page_url)
+    page_info = extract_from_captured_page(captured_text, win_title, clean_url)
+    html_info = {}
+
+    if allow_net and clean_url.startswith(("http://", "https://")):
+        html_info = fetch_html_source_metadata(clean_url)
+
+    used_html = False
+    if html_info.get("title_strong"):
+        title = html_info["title_strong"]
+        used_html = True
+    else:
+        title = page_info.get("title") or html_info.get("title_weak") or ""
+
+    if html_info.get("authors"):
+        authors = html_info["authors"]
+        used_html = True
+    else:
+        authors = page_info.get("authors") or []
+
+    publisher = (
+        html_info.get("publisher")
+        or page_info.get("publisher")
+        or _domain_from_url(clean_url)
+    )
+    year = html_info.get("year") or page_info.get("year") or ""
+
+    if not title and not authors:
+        return None
+
+    return {
+        "v": 2,
+        "status": "ok",
+        "title": title,
+        "subtitle": "",
+        "authors": authors,
+        "publisher": publisher,
+        "year": year,
+        "url": clean_url,
+        "source": "page_source" if used_html else "page",
+        "query": "",
+        "candidates": [],
+        "error": html_info.get("fetch_error", "") if not used_html else "",
+    }
+
+def get_window_top_left(wid, geom):
+    if shutil.which("xwininfo"):
+        res = run_cmd(["xwininfo", "-id", wid], timeout=2)
+        if res and res.stdout:
+            mx = re.search(r"Absolute upper-left X:\s*(-?\d+)", res.stdout)
+            my = re.search(r"Absolute upper-left Y:\s*(-?\d+)", res.stdout)
+            if mx and my:
+                return int(mx.group(1)), int(my.group(1))
+    if "X" in geom and "Y" in geom:
+        try:
+            return int(geom["X"]), int(geom["Y"])
+        except Exception:
+            pass
+    return None, None
+
+
+def detect_browser_kind(wid, win_class, win_title):
+    cls = (win_class or "").lower()
+    if not cls and shutil.which("xprop"):
+        xp = run_cmd(["xprop", "-id", wid, "WM_CLASS"], timeout=2)
+        if xp and xp.stdout:
+            cls = xp.stdout.lower()
+    t_low = (win_title or "").lower()
+    is_firefox = any(b in cls for b in FIREFOX_CLASSES) or any(
+        b in t_low for b in ("mozilla firefox", "librewolf", "waterfox", "zen browser", "floorp")
+    )
+    is_browser = (
+        is_firefox
+        or any(b in cls for b in BROWSER_CLASSES)
+        or any(b in t_low for b in ("google chrome", "chromium", "brave", "vivaldi", "microsoft edge", "opera"))
+    )
+    return is_firefox, is_browser, cls
+
+
+def switch_browser_tab_at_click(wid, mouse, geom, before_title):
+    try:
+        mx = int(mouse.get("X", -1))
+        my = int(mouse.get("Y", -1))
+    except Exception:
+        return False, before_title, None
+
+    if mx < 0 or my < 0:
+        return False, before_title, None
+
+    _, wy = get_window_top_left(wid, geom)
+    rel_y = (my - wy) if wy is not None else my
+
+    # 상단 탭 바 영역(-45 ~ 150px): CSD 그림자, 타이틀바, 메뉴바, 배율 오차 모두 포함
+    if not (-45 <= rel_y <= 150):
+        return False, before_title, rel_y
+
+    # 미세 포인터 이동으로 GTK3/Firefox 호버 대상을 갱신한 뒤 80ms 클릭
+    run_cmd(
+        [
+            "xdotool",
+            "mousemove", "--sync", str(max(0, mx - 2)), str(my),
+            "sleep", "0.04",
+            "mousemove", "--sync", str(mx), str(my),
+            "sleep", "0.04",
+            "mousedown", "--clearmodifiers", "1",
+            "sleep", "0.08",
+            "mouseup", "--clearmodifiers", "1",
+        ],
+        timeout=4,
+    )
+
+    # 탭 전환으로 창 제목이 바뀔 때까지 최대 0.7초 대기
+    new_title = before_title
+    for _ in range(7):
+        time.sleep(0.10)
+        title_res = run_cmd(["xdotool", "getwindowname", wid], timeout=2)
+        cand = title_res.stdout.strip() if (title_res and title_res.stdout) else ""
+        if cand and cand != before_title:
+            new_title = cand
+            time.sleep(0.18)
+            break
+
+    return True, new_title, rel_y
+
+
+def capture_from_crosshair(allow_net=True):
     missing = [tool for tool in ("xdotool", "xclip") if not shutil.which(tool)]
     if missing:
         show_error_dialog(
@@ -283,41 +1273,31 @@ def capture_from_crosshair():
         )
         return None, None
 
+    # 사용자 물리 마우스 버튼 해제 안정화 후 대상 창 활성화·포커스
+    time.sleep(0.12)
     run_cmd(["xdotool", "windowactivate", "--sync", wid], timeout=3)
-    time.sleep(0.18)
+    run_cmd(["xdotool", "windowfocus", "--sync", wid], timeout=2)
+    time.sleep(0.20)
 
-    is_firefox = any(b in win_class for b in FIREFOX_CLASSES)
-    is_browser = any(b in win_class for b in BROWSER_CLASSES)
+    is_firefox, is_browser, win_class = detect_browser_kind(wid, win_class, win_title)
 
     if is_browser:
-        try:
-            mx = int(mouse.get("X", 0))
-            my = int(mouse.get("Y", 0))
-            wy = int(geom.get("Y", 0))
-            rel_y = my - wy
-            if 0 <= rel_y <= 90:
-                run_cmd(
-                    ["xdotool", "mousemove", "--sync", str(mx), str(my), "click", "1"],
-                    timeout=3,
-                )
-                time.sleep(0.32)
-                title_res = run_cmd(["xdotool", "getwindowname", wid])
-                if title_res and title_res.stdout.strip():
-                    win_title = title_res.stdout.strip()
-        except Exception:
-            pass
+        _, win_title, _ = switch_browser_tab_at_click(wid, mouse, geom, win_title)
 
     source_key = f"{win_class}:{win_title}"
+    page_url = ""
     captured_text = ""
 
     if is_firefox:
         url = get_browser_url()
         if url.startswith("about:reader?url="):
             raw_url = urllib.parse.unquote(url.split("about:reader?url=", 1)[1])
-            source_key = f"url:{raw_url}"
+            page_url = strip_tracking_params(raw_url)
+            source_key = f"url:{page_url}"
             captured_text = copy_focused_browser_page()
         elif url.startswith(("http://", "https://")):
-            source_key = f"url:{url}"
+            page_url = strip_tracking_params(url)
+            source_key = f"url:{page_url}"
             send_keys("ctrl+f", delay=0.08)
             send_keys("Escape", delay=0.10)
             send_keys("ctrl+alt+r", delay=0.15)
@@ -350,7 +1330,8 @@ def capture_from_crosshair():
     elif is_browser:
         url = get_browser_url()
         if url.startswith(("http://", "https://")):
-            source_key = f"url:{url}"
+            page_url = strip_tracking_params(url)
+            source_key = f"url:{page_url}"
         captured_text = copy_focused_browser_page()
 
     else:
@@ -371,7 +1352,1426 @@ def capture_from_crosshair():
     if final_title_res and final_title_res.stdout.strip():
         win_title = final_title_res.stdout.strip()
 
-    return save_or_update_temp_file(source_key, win_title, captured_text)
+    target_path, suggested_name = save_or_update_temp_file(source_key, win_title, captured_text)
+
+    abs_path = os.path.abspath(os.path.realpath(target_path))
+    existing_meta = (load_all_states().get(abs_path) or {}).get("meta")
+    if not (isinstance(existing_meta, dict) and existing_meta.get("source") == "manual"):
+        page_meta = extract_page_and_source_metadata(
+            captured_text, win_title, page_url=page_url, allow_net=allow_net
+        )
+        if page_meta:
+            save_file_state(abs_path, meta=page_meta)
+            t = page_meta.get("title") or ""
+            a = (page_meta.get("authors") or [""])[0]
+            if t:
+                base = f"{t} - {a}" if a else t
+                suggested_name = sanitize_filename(base, max_len=65) + ".txt"
+        else:
+            clean_u = strip_tracking_params(page_url)
+            save_file_state(
+                abs_path,
+                meta={
+                    "v": 2,
+                    "status": "none",
+                    "title": "",
+                    "subtitle": "",
+                    "authors": [],
+                    "publisher": _domain_from_url(clean_u),
+                    "year": "",
+                    "url": clean_u,
+                    "source": "page" if clean_u else "skipped_nonbook",
+                    "query": "",
+                    "candidates": [],
+                    "error": "페이지에서 제목·저자를 추출하지 못함 (e로 직접 입력)",
+                },
+            )
+
+    return target_path, suggested_name
+
+# ---------------------------------------------------------------------------
+# 도서 제목·저자 자동 감지 (로컬 헤더 + 프록시 자동 대응 웹 도서 검색)
+# ---------------------------------------------------------------------------
+
+STOPWORDS_EN = {
+    "about", "after", "again", "against", "almost", "already", "always", "among",
+    "another", "around", "because", "before", "being", "between", "cannot", "chapter",
+    "could", "during", "either", "enough", "every", "first", "found", "great", "having",
+    "however", "into", "itself", "large", "later", "least", "little", "might", "never",
+    "nothing", "often", "other", "others", "people", "perhaps", "place", "point",
+    "quite", "rather", "really", "right", "seems", "several", "shall", "should",
+    "since", "small", "something", "sometimes", "still", "taking", "their", "them",
+    "themselves", "there", "these", "thing", "things", "think", "those", "though",
+    "three", "through", "today", "together", "under", "until", "using", "various",
+    "water", "where", "whether", "which", "while", "whose", "within", "without",
+    "woman", "women", "words", "world", "would", "write", "written", "years", "young",
+}
+
+STOPWORDS_KO = {
+    "그리고", "그러나", "하지만", "그래서", "그런데", "때문에", "위해서", "통해서",
+    "우리는", "우리가", "우리의", "그것은", "그것이", "이것은", "이것이", "것이다",
+    "것으로", "것을", "있는", "없는", "하는", "되는", "대한", "모든", "어떤",
+    "매우", "가장", "다시", "함께", "통해", "대해", "에서", "으로", "까지",
+}
+
+
+def detect_proxy_url():
+    for env_key in ("TXM_PROXY", "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    try:
+        with socket.create_connection((NETSHARE_PROXY_HOST, NETSHARE_PROXY_PORT), timeout=0.25):
+            return f"http://{NETSHARE_PROXY_HOST}:{NETSHARE_PROXY_PORT}"
+    except Exception:
+        return None
+
+
+def http_get_json(url, timeout=LOOKUP_TIMEOUT):
+    proxy_url = detect_proxy_url()
+    if proxy_url:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+    else:
+        opener = urllib.request.build_opener()
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "txm-reader/1.3 (Linux; Xubuntu desktop text viewer)",
+            "Accept": "application/json",
+        },
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+
+def extract_local_metadata(raw_text):
+    head_lines = [line.strip() for line in raw_text.splitlines()[:30] if line.strip()]
+    title = ""
+    authors = []
+
+    for idx, line in enumerate(head_lines[:20]):
+        m_title = re.match(r"^(?:title|제목)\s*[:：]\s*(.+)$", line, flags=re.I)
+        if m_title and not title:
+            title = m_title.group(1).strip()
+            continue
+
+        m_author = re.match(
+            r"^(?:author|authors|written\s+by|저자|지은이|글쓴이)\s*[:：]\s*(.+)$",
+            line,
+            flags=re.I,
+        )
+        if m_author and not authors:
+            raw_a = m_author.group(1).strip()
+            authors = [a.strip() for a in re.split(r"[,;/]|(?:\s+and\s+)", raw_a) if a.strip()]
+            continue
+
+        if idx <= 6 and not authors:
+            m_by = re.match(
+                r"^(?:by|written\s+by)\s+([A-Za-z가-힣][A-Za-z가-힣 .,'-]{1,60})$",
+                line,
+                flags=re.I,
+            )
+            if m_by:
+                authors = [m_by.group(1).strip()]
+                if not title and idx > 0 and len(head_lines[idx - 1]) <= 120:
+                    cand = head_lines[idx - 1]
+                    if not re.match(r"^(chapter|part|section|제\s*\d+\s*장)\b", cand, flags=re.I):
+                        title = cand
+
+    if title and authors:
+        return {
+            "status": "ok",
+            "title": title,
+            "subtitle": "",
+            "authors": authors,
+            "publisher": "",
+            "year": "",
+            "source": "local",
+            "query": "",
+            "candidates": [],
+            "error": "",
+        }
+    return None
+
+
+def _is_likely_quote(sent):
+    if '"' in sent or "\u201c" in sent or "\u201d" in sent:
+        return True
+    if re.search(r"\b(wrote|writes|argued|quoted|quoting|cited|says|pp?\.\s*\d+)\b", sent, flags=re.I):
+        return True
+    return False
+
+
+def _snippets_from_chunk(chunk, include_quotes=False):
+    if chunk.count("\n\n") < 2:
+        paras = [re.sub(r"\s+", " ", chunk).strip()]
+    else:
+        paras = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n", chunk)]
+
+    clean_cands = []
+    fallback_cands = []
+
+    for para in paras:
+        if len(para) < 40:
+            continue
+        if para.startswith(("===", "---", "http://", "https://", "Copyright", "©")):
+            continue
+        if re.match(r"^(chapter|part|contents|table of contents|isbn|notes|endnotes|제\s*\d+\s*장)\b", para, flags=re.I):
+            continue
+
+        para = para.replace("\u2019", "'").replace("\u2018", "'")
+        para = re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1\2", para)
+
+        for sent in re.split(r"(?<=[.!?。])\s+", para):
+            is_quote = _is_likely_quote(sent)
+            s = sent.replace("\u201c", '"').replace("\u201d", '"')
+            s = re.sub(r"(?<!\w)'|'(?!\w)|[\"()\[\]{}<>*_#`;:,]+", " ", s)
+            s = re.sub(r"\s+", " ", s).strip(" .:-—–")
+            if not s:
+                continue
+
+            # 발췌문/인용문 원전 검색(include_quotes=True) 시 따옴표 안 문장도 우선 후보에 포함
+            bucket = clean_cands if (include_quotes or not is_quote) else fallback_cands
+
+            if re.search(r"[가-힣]", s):
+                words = s.split()
+                if len(words) < 5:
+                    continue
+                snip = " ".join(words[:7])
+                if len(snip) > 44:
+                    snip = snip[:44].rsplit(" ", 1)[0]
+                if len(snip) >= 18:
+                    bucket.append((1, len(set(snip)), snip))
+            else:
+                words = [w for w in s.split() if re.search(r"[A-Za-z]", w)]
+                if len(words) < 8:
+                    continue
+                best_slice = None
+                for i in range(0, min(len(words) - 7, 10)):
+                    sl = words[i : i + 8]
+                    phrase = " ".join(sl)
+                    if not (38 <= len(phrase) <= 92):
+                        continue
+                    has_special = any(("'" in w or re.search(r"\d", w)) for w in sl)
+                    score = (0 if has_special else 2, len(set(phrase.lower())), len(phrase))
+                    if best_slice is None or score > best_slice[0]:
+                        best_slice = (score, phrase)
+                if best_slice:
+                    bucket.append((best_slice[0][0], best_slice[0][1], best_slice[1]))
+        if len(clean_cands) >= 12:
+            break
+
+    clean_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    fallback_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [c[2] for c in clean_cands] + [c[2] for c in fallback_cands]
+
+
+def extract_search_snippets(raw_text, max_snippets=4, focus_text="", include_quotes=False):
+    picked = []
+    seen = set()
+
+    # 현재 읽고 있는 화면 구절이 전달되면 최우선으로 최대 2개 추출
+    if focus_text:
+        for snip in _snippets_from_chunk(focus_text, include_quotes=include_quotes):
+            low = snip.lower()
+            if low not in seen:
+                seen.add(low)
+                picked.append(snip)
+            if len(picked) >= min(2, max_snippets):
+                break
+
+    n = len(raw_text)
+    if n <= 12000:
+        windows = [raw_text]
+    else:
+        windows = [
+            raw_text[:9000],
+            raw_text[int(n * 0.25) : int(n * 0.25) + 8000],
+            raw_text[int(n * 0.50) : int(n * 0.50) + 8000],
+            raw_text[int(n * 0.72) : int(n * 0.72) + 8000],
+        ]
+
+    for w in windows:
+        if len(picked) >= max_snippets:
+            break
+        for snip in _snippets_from_chunk(w, include_quotes=include_quotes):
+            low = snip.lower()
+            if low not in seen:
+                seen.add(low)
+                picked.append(snip)
+                break
+
+    if len(picked) < max_snippets:
+        for snip in _snippets_from_chunk(raw_text[:20000], include_quotes=include_quotes):
+            low = snip.lower()
+            if low not in seen:
+                seen.add(low)
+                picked.append(snip)
+            if len(picked) >= max_snippets:
+                break
+
+    if not picked:
+        sample = focus_text or raw_text[:4000]
+        flat = re.sub(r"[\"'()\[\]{}<>*_#`\s]+", " ", sample).strip()
+        words = flat.split()
+        if len(words) >= 6:
+            picked.append(" ".join(words[:8]))
+
+    return picked
+
+def extract_topic_keywords(raw_text, exclude_tokens=None, max_kw=3):
+    excl = {t.lower() for t in (exclude_tokens or [])}
+    sample = raw_text[:40000]
+    counts = {}
+    if re.search(r"[가-힣]", sample[:2000]):
+        for w in re.findall(r"[가-힣]{2,6}", sample):
+            if w in STOPWORDS_KO or w.lower() in excl:
+                continue
+            counts[w] = counts.get(w, 0) + 1
+    else:
+        for w in re.findall(r"\b[A-Za-z]{5,16}\b", sample):
+            lw = w.lower()
+            if lw in STOPWORDS_EN or lw in excl:
+                continue
+            counts[lw] = counts.get(lw, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    return [w for w, cnt in ranked[:max_kw] if cnt >= 2]
+
+
+def _hint_tokens(filename_hint):
+    stem = os.path.splitext(os.path.basename(filename_hint or ""))[0]
+    stop = {"txt", "book", "chapter", "part", "text", "web", "capture", "doc", "notes", "file"}
+    return [w.lower() for w in re.findall(r"[A-Za-z가-힣]{3,}", stem) if w.lower() not in stop]
+
+
+def _score_candidate(title, authors, hints):
+    if not hints:
+        return 0
+    hay = (title + " " + " ".join(authors)).lower()
+    return sum(1 for h in hints if h in hay)
+
+
+def _norm_book_key(title, authors):
+    base_title = (title or "").split(":", 1)[0]
+    t = re.sub(r"[^a-z0-9가-힣]+", "", base_title.lower())
+    first_a = (authors[0] if authors else "").strip().lower()
+    if first_a and not re.search(r"[가-힣]", first_a):
+        parts = re.findall(r"[a-z]+", first_a)
+        a = parts[-1] if parts else ""
+    else:
+        a = re.sub(r"[^a-z0-9가-힣]+", "", first_a)
+    return (t[:36], a[:20])
+
+
+def query_open_library(query_str, snippet):
+    url = (
+        "https://openlibrary.org/search/inside.json?"
+        + urllib.parse.urlencode({"q": query_str, "limit": 10, "facets": "false"})
+    )
+    data = http_get_json(url)
+    hits = (data.get("hits") or {}).get("hits") or []
+    results = []
+    for hit in hits:
+        ed = hit.get("edition") or {}
+        fields = hit.get("fields") or {}
+
+        title = (ed.get("title") or "").strip()
+        if not title:
+            mt = fields.get("meta_title")
+            if isinstance(mt, list) and mt:
+                title = str(mt[0]).strip()
+            elif isinstance(mt, str):
+                title = mt.strip()
+        if not title:
+            continue
+
+        authors = []
+        for a in (ed.get("authors") or []):
+            if isinstance(a, dict) and a.get("name"):
+                authors.append(str(a["name"]).strip())
+            elif isinstance(a, str) and a.strip():
+                authors.append(a.strip())
+        if not authors:
+            mc = fields.get("meta_creator")
+            if isinstance(mc, list):
+                authors = [str(a).strip() for a in mc if str(a).strip()]
+            elif isinstance(mc, str) and mc.strip():
+                authors = [mc.strip()]
+
+        year = ""
+        raw_year = ed.get("publish_year") or fields.get("meta_year")
+        if isinstance(raw_year, list) and raw_year:
+            year = str(raw_year[0]).strip()
+        elif raw_year:
+            year = str(raw_year).strip()
+
+        publisher = ""
+        raw_pub = ed.get("publishers") or fields.get("meta_publisher")
+        if isinstance(raw_pub, list) and raw_pub:
+            publisher = str(raw_pub[0]).strip()
+        elif isinstance(raw_pub, str):
+            publisher = raw_pub.strip()
+
+        results.append(
+            {
+                "status": "ok",
+                "title": title,
+                "subtitle": (ed.get("subtitle") or "").strip(),
+                "authors": authors,
+                "publisher": publisher,
+                "year": year,
+                "source": "openlibrary",
+                "query": snippet,
+                "error": "",
+            }
+        )
+    return results
+
+
+def query_open_library_catalog(hints, keywords):
+    queries = []
+    if hints and keywords:
+        queries.append(" ".join(hints[:2] + keywords[:2]))
+        queries.append(" ".join(hints[:2] + keywords[:1]))
+    if hints:
+        queries.append(" ".join(hints[:2]))
+    elif keywords:
+        queries.append(" ".join(keywords[:3]))
+
+    seen_keys = set()
+    results = []
+    for q_str in queries:
+        if len(results) >= 6:
+            break
+        url = (
+            "https://openlibrary.org/search.json?"
+            + urllib.parse.urlencode(
+                {
+                    "q": q_str,
+                    "limit": 8,
+                    "fields": "title,subtitle,author_name,first_publish_year,publisher",
+                }
+            )
+        )
+        try:
+            data = http_get_json(url)
+        except Exception:
+            continue
+        for doc in (data.get("docs") or []):
+            title = (doc.get("title") or "").strip()
+            if not title:
+                continue
+            authors = [str(a).strip() for a in (doc.get("author_name") or []) if str(a).strip()]
+            if hints and _score_candidate(title, authors, hints) == 0:
+                continue
+            key = _norm_book_key(title, authors)
+            if not key[0] or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pub_list = doc.get("publisher") or []
+            publisher = str(pub_list[0]).strip() if isinstance(pub_list, list) and pub_list else ""
+            year = str(doc.get("first_publish_year") or "").strip()
+            results.append(
+                {
+                    "status": "ok",
+                    "title": title,
+                    "subtitle": (doc.get("subtitle") or "").strip(),
+                    "authors": authors,
+                    "publisher": publisher,
+                    "year": year,
+                    "source": "openlibrary_catalog",
+                    "query": q_str,
+                    "reason": "파일명·키워드 후보" if hints else "키워드 후보",
+                    "error": "",
+                }
+            )
+            if len(results) >= 6:
+                break
+    return results
+
+
+def query_google_books(query_str, snippet):
+    api_key = (os.environ.get("GOOGLE_BOOKS_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError("API 키 미설정(GOOGLE_BOOKS_API_KEY)")
+
+    params = {
+        "q": query_str,
+        "maxResults": 5,
+        "fields": "items(volumeInfo(title,subtitle,authors,publisher,publishedDate))",
+        "key": api_key,
+    }
+    url = "https://www.googleapis.com/books/v1/volumes?" + urllib.parse.urlencode(params)
+    data = http_get_json(url)
+    items = data.get("items") or []
+    results = []
+    for item in items:
+        info = item.get("volumeInfo") or {}
+        title = (info.get("title") or "").strip()
+        if not title:
+            continue
+        authors = [str(a).strip() for a in (info.get("authors") or []) if str(a).strip()]
+        pub_date = str(info.get("publishedDate") or "").strip()
+        year = pub_date[:4] if len(pub_date) >= 4 else pub_date
+        results.append(
+            {
+                "status": "ok",
+                "title": title,
+                "subtitle": (info.get("subtitle") or "").strip(),
+                "authors": authors,
+                "publisher": (info.get("publisher") or "").strip(),
+                "year": year,
+                "source": "googlebooks",
+                "query": snippet,
+                "error": "",
+            }
+        )
+    return results
+
+
+def lookup_book_metadata_web(raw_text, filename_hint="", focus_text="", include_quotes=False):
+    snippets = extract_search_snippets(
+        raw_text, max_snippets=4, focus_text=focus_text, include_quotes=include_quotes
+    )
+    hints = _hint_tokens(filename_hint)
+    keywords = extract_topic_keywords(raw_text, exclude_tokens=hints, max_kw=3)
+
+    if not snippets and not hints:
+        return {
+            "status": "none",
+            "title": "",
+            "subtitle": "",
+            "authors": [],
+            "publisher": "",
+            "year": "",
+            "source": "none",
+            "query": "",
+            "candidates": [],
+            "error": "검색용 본문 문장을 추출하지 못함",
+        }
+
+    errors = []
+    votes = {}
+    has_gb_key = bool((os.environ.get("GOOGLE_BOOKS_API_KEY") or "").strip())
+
+    def record_hits(snip_idx, cands):
+        for cand in cands:
+            key = _norm_book_key(cand["title"], cand["authors"])
+            if not key[0]:
+                continue
+            h_score = _score_candidate(cand["title"], cand["authors"], hints)
+            entry = votes.get(key)
+            if entry is None:
+                entry = {
+                    "snippets": set(),
+                    "hint_score": h_score,
+                    "cand": cand,
+                }
+                votes[key] = entry
+            entry["snippets"].add(snip_idx)
+            entry["hint_score"] = max(entry["hint_score"], h_score)
+            if len(cand.get("authors") or []) > len(entry["cand"].get("authors") or []):
+                entry["cand"] = cand
+
+    def pick_high_confidence():
+        if not votes:
+            return None
+        ranked = sorted(
+            votes.values(),
+            key=lambda e: (e["hint_score"] > 0, len(e["snippets"]), e["hint_score"], bool(e["cand"].get("authors"))),
+            reverse=True,
+        )
+        top = ranked[0]
+        second = ranked[1] if len(ranked) > 1 else None
+        # (1) 파일명 힌트 일치 + 본문 구절 일치(동점 후보 없음)
+        if top["hint_score"] > 0 and len(top["snippets"]) >= 1:
+            if second is None or not (second["hint_score"] > 0 and len(second["snippets"]) >= len(top["snippets"])):
+                res = dict(top["cand"])
+                res["candidates"] = []
+                return res
+        # (2) 2개 이상 독립 구절 교차 일치 (파일명 힌트가 없거나 힌트도 일치할 때)
+        if len(top["snippets"]) >= 2 and (not hints or top["hint_score"] > 0):
+            if second is None or len(top["snippets"]) > len(second["snippets"]):
+                res = dict(top["cand"])
+                res["candidates"] = []
+                return res
+        return None
+
+    for snip_idx, snippet in enumerate(snippets):
+        is_korean = bool(re.search(r"[가-힣]", snippet))
+        if has_gb_key:
+            providers = (
+                (("Google Books", query_google_books), ("Open Library", query_open_library))
+                if is_korean
+                else (("Open Library", query_open_library), ("Google Books", query_google_books))
+            )
+        else:
+            providers = (("Open Library", query_open_library),)
+
+        for name, fn in providers:
+            queries = []
+            if hints:
+                if name == "Google Books":
+                    queries.append(f'"{snippet}" inauthor:{hints[0]}')
+                else:
+                    queries.append(f'"{snippet}" {hints[0]}')
+            queries.append(f'"{snippet}"')
+
+            for q_str in queries:
+                try:
+                    hits = fn(q_str, snippet)
+                    if hits:
+                        record_hits(snip_idx, hits)
+                        verified = pick_high_confidence()
+                        if verified:
+                            return verified
+                        if hints and q_str == queries[0]:
+                            continue
+                        break
+                except urllib.error.HTTPError as e:
+                    errors.append(f"{name} HTTP {e.code}")
+                    break
+                except Exception as e:
+                    errors.append(f"{name}: {e}")
+                    break
+
+    verified = pick_high_confidence()
+    if verified:
+        return verified
+
+    # 확신 불가 -> 본문 검색 후보 + 카탈로그(파일명·키워드) 후보를 합쳐 최대 5권으로 좁힘
+    shortlist = []
+    seen_keys = set()
+
+    def add_to_shortlist(cand, reason):
+        key = _norm_book_key(cand.get("title"), cand.get("authors") or [])
+        if not key[0] or key in seen_keys:
+            return
+        seen_keys.add(key)
+        item = {
+            "title": cand.get("title") or "",
+            "subtitle": cand.get("subtitle") or "",
+            "authors": cand.get("authors") or [],
+            "publisher": cand.get("publisher") or "",
+            "year": cand.get("year") or "",
+            "source": cand.get("source") or "openlibrary",
+            "query": cand.get("query") or "",
+            "reason": reason,
+        }
+        shortlist.append(item)
+
+    ranked_votes = sorted(
+        votes.values(),
+        key=lambda e: (e["hint_score"] > 0, len(e["snippets"]), e["hint_score"], bool(e["cand"].get("authors"))),
+        reverse=True,
+    )
+    # 1순위: 본문 검색 + 파일명 힌트 일치 후보
+    for e in ranked_votes:
+        if e["hint_score"] > 0:
+            add_to_shortlist(e["cand"], f"본문 {len(e['snippets'])}구절·파일명 일치")
+
+    # 2순위: 파일명 힌트·본문 키워드로 카탈로그 좁히기 (스캔본 없는 신간/저작권 도서 대응)
+    if len(shortlist) < 5 and (hints or not ranked_votes):
+        for c in query_open_library_catalog(hints, keywords):
+            add_to_shortlist(c, c.get("reason") or "키워드 후보")
+            if len(shortlist) >= 5:
+                break
+
+    # 3순위: 파일명 힌트가 없었거나 카탈로그에도 없으면 본문 단일 일치 후보 추가
+    if len(shortlist) < 5:
+        for e in ranked_votes:
+            if e["hint_score"] == 0:
+                add_to_shortlist(e["cand"], f"본문 {len(e['snippets'])}구절 일치")
+            if len(shortlist) >= 5:
+                break
+
+    shortlist = shortlist[:5]
+    if shortlist:
+        return {
+            "status": "ambiguous",
+            "title": "",
+            "subtitle": "",
+            "authors": [],
+            "publisher": "",
+            "year": "",
+            "source": "candidates",
+            "query": snippets[0] if snippets else " ".join(hints + keywords),
+            "candidates": shortlist,
+            "error": f"확실한 단일 일치 없음 — 후보 {len(shortlist)}개 중 선택 (1–{len(shortlist)})",
+        }
+
+    if not has_gb_key:
+        errors.append("Google Books 생략(키 미설정)")
+    uniq_err = list(dict.fromkeys(errors))
+    return {
+        "status": "none",
+        "title": "",
+        "subtitle": "",
+        "authors": [],
+        "publisher": "",
+        "year": "",
+        "source": "none",
+        "query": snippets[0] if snippets else "",
+        "candidates": [],
+        "error": " / ".join(uniq_err[:3]) if uniq_err else "검색 결과 0건",
+    }
+
+class InfoDialogWindow(Gtk.Window):
+    def __init__(self, parent):
+        super().__init__(title="TXM 상세 정보")
+        self.parent = parent
+        self.current_candidates = []
+        self.set_transient_for(parent)
+        self.set_modal(True)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_resizable(False)
+        self.set_gravity(Gdk.Gravity.NORTH_WEST)
+
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        frame.set_name("info-frame")
+        self.add(frame)
+
+        header = Gtk.Label(label="문서 · 도서 상세 정보")
+        header.set_xalign(0.0)
+        header.set_name("info-header")
+        frame.pack_start(header, False, False, 0)
+
+        self.title_label = Gtk.Label()
+        self.title_label.set_xalign(0.0)
+        self.title_label.set_line_wrap(True)
+        self.title_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.title_label.set_max_width_chars(68)
+        self.title_label.set_selectable(True)
+        self.title_label.set_can_focus(False)
+        self.title_label.set_name("info-title")
+        frame.pack_start(self.title_label, False, False, 0)
+
+        self.body_label = Gtk.Label()
+        self.body_label.set_xalign(0.0)
+        self.body_label.set_line_wrap(True)
+        self.body_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.body_label.set_max_width_chars(76)
+        self.body_label.set_selectable(True)
+        self.body_label.set_can_focus(False)
+        self.body_label.set_name("info-body")
+        frame.pack_start(self.body_label, False, False, 0)
+
+        self.cand_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.cand_box.set_no_show_all(True)
+        frame.pack_start(self.cand_box, False, False, 0)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        frame.pack_start(sep, False, False, 2)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        frame.pack_start(btn_row, False, False, 0)
+
+        self.hint_label = Gtk.Label()
+        self.hint_label.set_xalign(0.0)
+        self.hint_label.set_hexpand(True)
+        self.hint_label.set_name("info-hint")
+        btn_row.pack_start(self.hint_label, True, True, 0)
+
+        edit_btn = Gtk.Button(label="직접 수정 (e)")
+        edit_btn.set_can_focus(False)
+        edit_btn.connect("clicked", lambda _: self.edit_metadata_dialog())
+        btn_row.pack_start(edit_btn, False, False, 0)
+
+        self.book_search_btn = Gtk.Button(label="도서 검색 (b)")
+        self.book_search_btn.set_can_focus(False)
+        self.book_search_btn.connect("clicked", lambda _: self.trigger_book_search())
+        btn_row.pack_start(self.book_search_btn, False, False, 0)
+
+        self.research_btn = Gtk.Button(label="재검색 (r)")
+        self.research_btn.set_can_focus(False)
+        self.research_btn.connect("clicked", lambda _: self.trigger_research())
+        btn_row.pack_start(self.research_btn, False, False, 0)
+
+        copy_btn = Gtk.Button(label="복사 (c)")
+        copy_btn.set_can_focus(False)
+        copy_btn.connect("clicked", lambda _: self.copy_citation())
+        btn_row.pack_start(copy_btn, False, False, 0)
+
+        close_btn = Gtk.Button(label="닫기 (Esc)")
+        close_btn.set_can_focus(False)
+        close_btn.connect("clicked", lambda _: self.close_info())
+        btn_row.pack_start(close_btn, False, False, 0)
+
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("destroy", self.on_closed)
+
+        self.refresh_content()
+
+    def refresh_content(self):
+        p = self.parent
+        meta = p.book_meta or {}
+        title = meta.get("title") or ""
+        subtitle = meta.get("subtitle") or ""
+        authors = meta.get("authors") or []
+        publisher = meta.get("publisher") or ""
+        year = meta.get("year") or ""
+        source = meta.get("source") or "none"
+        query = meta.get("query") or ""
+        book_ref = meta.get("book_ref") if isinstance(meta.get("book_ref"), dict) else None
+        candidates = meta.get("candidates") or []
+        self.current_candidates = candidates if not p.meta_searching else []
+
+        if title:
+            full_title = f"{title}: {subtitle}" if subtitle else title
+            if p.meta_searching:
+                self.title_label.set_text(f"{full_title}  (도서 검색 중...)")
+            else:
+                self.title_label.set_text(full_title)
+        elif p.meta_searching:
+            self.title_label.set_text(f"{p.suggested_name}  (출처 검색 중...)")
+        elif candidates:
+            self.title_label.set_text(f"{p.suggested_name}  (후보 {len(candidates)}개 — 선택 대기)")
+        else:
+            self.title_label.set_text(p.suggested_name)
+
+        start_line = p.index + 1
+        end_line = min(p.index + p.lines_per_view, len(p.visual_lines))
+        total_lines = max(1, len(p.visual_lines))
+        pct = min(100.0, (end_line / total_lines) * 100.0)
+        char_count = len(p.raw_text.strip())
+        ov_text = "겹침 1줄" if p.overlap else "겹침 없음"
+
+        lines = []
+        if authors:
+            lines.append(f"저자: {', '.join(authors)}")
+        if publisher or year:
+            pub_parts = [x for x in (publisher, year) if x]
+            lines.append(f"출판: {' · '.join(pub_parts)}")
+
+        if book_ref and book_ref.get("title"):
+            br_t = book_ref["title"]
+            if book_ref.get("subtitle"):
+                br_t = f"{br_t}: {book_ref['subtitle']}"
+            br_a = ", ".join(book_ref.get("authors") or [])
+            br_y = f" ({book_ref['year']})" if book_ref.get("year") else ""
+            br_line = f"{br_t} — {br_a}{br_y}" if br_a else f"{br_t}{br_y}"
+            lines.append(f"원전 도서: {br_line}")
+
+        if p.meta_searching:
+            lines.append("출처: 백그라운드 검색 진행 중...")
+        else:
+            lines.append(f"출처: {SOURCE_LABELS.get(source, source)}")
+
+        page_url = meta.get("url") or ""
+        if page_url:
+            lines.append(f"원본 URL: {page_url}")
+        if query:
+            lines.append(f'검색 문구: "{query}"')
+        err_msg = meta.get("error") or ""
+        if err_msg and not candidates and not p.meta_searching:
+            if not title or not book_ref:
+                lines.append(f"안내/진단: {err_msg} (프록시: {detect_proxy_url() or '직접 연결'})")
+
+        file_kind = "임시 캡처 파일" if p.is_temp else "로컬 파일"
+        lines.append(f"파일({file_kind}): {p.file_key}")
+        lines.append(
+            f"진행률: {start_line}–{end_line} / {total_lines}줄 ({pct:.1f}%)  ·  "
+            f"글자 수: {char_count:,}자  ·  {p.font_size}pt / {ov_text}"
+        )
+
+        self.body_label.set_text("\n".join(lines))
+
+        for child in self.cand_box.get_children():
+            self.cand_box.remove(child)
+
+        # 웹 기사에서 원전 도서를 수동 검색한 경우에도 후보 목록을 항상 표시
+        if self.current_candidates:
+            cand_hdr_text = (
+                f"발췌 원전 도서 후보 (숫자 1–{len(self.current_candidates)} 키 또는 클릭으로 선택):"
+                if p.get_saved_page_url()
+                else f"가능한 도서 후보 (숫자 1–{len(self.current_candidates)} 키 또는 클릭으로 선택):"
+            )
+            cand_hdr = Gtk.Label(label=cand_hdr_text)
+            cand_hdr.set_xalign(0.0)
+            cand_hdr.set_name("cand-header")
+            self.cand_box.pack_start(cand_hdr, False, False, 2)
+
+            for idx, c in enumerate(self.current_candidates, 1):
+                c_title = c.get("title") or "(제목 없음)"
+                if c.get("subtitle"):
+                    c_title = f"{c_title}: {c['subtitle']}"
+                c_auth = ", ".join(c.get("authors") or []) or "저자 미상"
+                c_year = f" ({c['year']})" if c.get("year") else ""
+                c_reason = f"  [{c['reason']}]" if c.get("reason") else ""
+
+                btn = Gtk.Button()
+                btn.set_can_focus(False)
+                btn.set_name("cand-btn")
+                lbl = Gtk.Label(label=f"[{idx}]  {c_title} — {c_auth}{c_year}{c_reason}")
+                lbl.set_xalign(0.0)
+                lbl.set_line_wrap(True)
+                lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                lbl.set_max_width_chars(74)
+                btn.add(lbl)
+                btn.connect("clicked", lambda _, i=idx - 1: self.select_candidate(i))
+                self.cand_box.pack_start(btn, False, False, 0)
+
+            self.cand_box.show()
+            for child in self.cand_box.get_children():
+                child.show_all()
+            self.hint_label.set_text(
+                f"[1–{len(self.current_candidates)}] 후보 선택  ·  [b] 도서 재검색  ·  [e] 수정  ·  [i / Esc] 닫기"
+            )
+        else:
+            self.cand_box.hide()
+            self.hint_label.set_text("[b] 도서 DB 검색  ·  [e] 수정  ·  [r] 새로고침  ·  [c] 복사  ·  [Esc] 닫기")
+
+        self.book_search_btn.set_sensitive(not p.meta_searching)
+        if p.get_saved_page_url():
+            self.research_btn.set_label("페이지 재추출 (r)")
+            self.research_btn.set_sensitive(not p.meta_searching)
+            self.book_search_btn.set_label("원전 도서 검색 (b)")
+        elif p.is_book_txt_source():
+            self.research_btn.set_label("도서 재검색 (r)")
+            self.research_btn.set_sensitive(not p.meta_searching)
+            self.book_search_btn.set_label("현재구절 검색 (b)")
+        else:
+            self.research_btn.set_label("자동검색 제외")
+            self.research_btn.set_sensitive(False)
+            self.book_search_btn.set_label("도서 DB 검색 (b)")
+
+        self.cand_box.queue_resize()
+        self.queue_resize()
+        self.resize(1, 1)
+        GLib.idle_add(self.position_near_parent)
+
+    def select_candidate(self, idx):
+        if not (0 <= idx < len(self.current_candidates)):
+            return
+        c = self.current_candidates[idx]
+        p = self.parent
+        cur_meta = dict(p.book_meta or {})
+        is_web_article = bool(p.get_saved_page_url() and cur_meta.get("title"))
+
+        if is_web_article:
+            # 웹 기사는 기사 제목·URL을 보존하고 원전 도서(book_ref)로 별도 기록
+            cur_meta["v"] = 2
+            cur_meta["book_ref"] = {
+                "title": c.get("title") or "",
+                "subtitle": c.get("subtitle") or "",
+                "authors": c.get("authors") or [],
+                "publisher": c.get("publisher") or "",
+                "year": c.get("year") or "",
+                "source": c.get("source") or "selected",
+            }
+            cur_meta["candidates"] = []
+            cur_meta["error"] = ""
+            chosen_meta = cur_meta
+            notice_text = f"원전 도서 저장됨: {c.get('title') or ''}"
+        else:
+            chosen_meta = {
+                "v": 2,
+                "status": "ok",
+                "title": c.get("title") or "",
+                "subtitle": c.get("subtitle") or "",
+                "authors": c.get("authors") or [],
+                "publisher": c.get("publisher") or "",
+                "year": c.get("year") or "",
+                "url": cur_meta.get("url") or "",
+                "source": "selected",
+                "query": c.get("query") or "",
+                "candidates": [],
+                "error": "",
+            }
+            notice_text = f"선택 저장됨: {c.get('title') or ''}"
+
+        p.book_meta = chosen_meta
+        save_file_state(p.file_key, meta=chosen_meta)
+        p.update_window_title()
+        p.refresh_status()
+        self.refresh_content()
+        self.hint_label.set_text(notice_text)
+
+    def position_near_parent(self):
+        if not self.get_visible():
+            return False
+        wx, wy, ww, wh = self.parent.get_workarea()
+        win_w, win_h = self.get_size()
+        if win_w <= 1 or win_h <= 1:
+            _, nat = self.get_preferred_size()
+            win_w, win_h = nat.width, nat.height
+
+        px, py = self.parent.get_position()
+        x = min(max(wx + 12, px + 24), wx + ww - win_w - 12)
+        y = min(max(wy + 12, py + 24), wy + wh - win_h - 12)
+        self.move(int(x), int(y))
+        return False
+
+    def edit_metadata_dialog(self):
+        p = self.parent
+        meta = p.book_meta or {}
+        self.set_keep_above(False)
+        p.set_keep_above(False)
+
+        dlg = Gtk.Dialog(title="제목 · 저자 직접 수정", transient_for=self, flags=0)
+        dlg.add_buttons("취소", Gtk.ResponseType.CANCEL, "저장", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.set_default_size(460, -1)
+
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        box.add(grid)
+
+        t_lbl = Gtk.Label(label="제목:")
+        t_lbl.set_xalign(1.0)
+        t_ent = Gtk.Entry()
+        t_ent.set_hexpand(True)
+        t_ent.set_activates_default(True)
+        t_ent.set_text(meta.get("title") or "")
+
+        a_lbl = Gtk.Label(label="저자:")
+        a_lbl.set_xalign(1.0)
+        a_ent = Gtk.Entry()
+        a_ent.set_hexpand(True)
+        a_ent.set_activates_default(True)
+        a_ent.set_text(", ".join(meta.get("authors") or []))
+
+        grid.attach(t_lbl, 0, 0, 1, 1)
+        grid.attach(t_ent, 1, 0, 1, 1)
+        grid.attach(a_lbl, 0, 1, 1, 1)
+        grid.attach(a_ent, 1, 1, 1, 1)
+        dlg.show_all()
+
+        resp = dlg.run()
+        new_title = t_ent.get_text().strip()
+        new_authors_raw = a_ent.get_text().strip()
+        dlg.destroy()
+
+        p.set_keep_above(True)
+        self.set_keep_above(True)
+        self.present()
+
+        if resp == Gtk.ResponseType.OK:
+            authors = [a.strip() for a in re.split(r"[,;/]", new_authors_raw) if a.strip()]
+            new_meta = {
+                "v": 2,
+                "status": "ok" if new_title else "none",
+                "title": new_title,
+                "subtitle": "",
+                "authors": authors,
+                "publisher": meta.get("publisher") or "",
+                "year": meta.get("year") or "",
+                "url": meta.get("url") or "",
+                "source": "manual" if new_title else ("page" if meta.get("url") else "none"),
+                "query": "",
+                "candidates": [],
+                "error": "",
+            }
+            if isinstance(meta.get("book_ref"), dict):
+                new_meta["book_ref"] = meta["book_ref"]
+            p.book_meta = new_meta
+            save_file_state(p.file_key, meta=new_meta)
+            p.update_window_title()
+            p.refresh_status()
+            self.refresh_content()
+
+    def trigger_research(self):
+        self.parent.start_metadata_lookup(force=True)
+        self.refresh_content()
+
+    def trigger_book_search(self):
+        self.parent.start_book_excerpt_lookup()
+        self.refresh_content()
+
+    def copy_citation(self):
+        text = self.parent.get_full_citation_text()
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+        self.hint_label.set_text(f"복사됨: {text[:50]}")
+
+    def close_info(self):
+        self.destroy()
+
+    def on_closed(self, widget):
+        self.parent.info_win = None
+        self.parent.present()
+        GLib.idle_add(self.parent.clear_selection)
+
+    def on_key_press(self, widget, event):
+        k = event.keyval
+        num_map = {
+            Gdk.KEY_1: 0, Gdk.KEY_KP_1: 0,
+            Gdk.KEY_2: 1, Gdk.KEY_KP_2: 1,
+            Gdk.KEY_3: 2, Gdk.KEY_KP_3: 2,
+            Gdk.KEY_4: 3, Gdk.KEY_KP_4: 3,
+            Gdk.KEY_5: 4, Gdk.KEY_KP_5: 4,
+        }
+        if k in num_map and num_map[k] < len(self.current_candidates):
+            self.select_candidate(num_map[k])
+            return True
+        if k in (Gdk.KEY_Escape, Gdk.KEY_i, Gdk.KEY_I, Gdk.KEY_q, Gdk.KEY_Q, Gdk.KEY_space, Gdk.KEY_Return):
+            self.close_info()
+            return True
+        if k in (Gdk.KEY_b, Gdk.KEY_B):
+            self.trigger_book_search()
+            return True
+        if k in (Gdk.KEY_e, Gdk.KEY_E):
+            self.edit_metadata_dialog()
+            return True
+        if k in (Gdk.KEY_r, Gdk.KEY_R):
+            self.trigger_research()
+            return True
+        if k in (Gdk.KEY_c, Gdk.KEY_C):
+            self.copy_citation()
+            return True
+        return True
+
+class HistoryDialogWindow(Gtk.Window):
+    def __init__(self, parent):
+        super().__init__(title="TXM 읽기 기록 관리")
+        self.parent = parent
+        self.entries = []
+        self.selected_idx = 0
+        self._rebuilding = False
+
+        self.set_transient_for(parent)
+        self.set_modal(True)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_resizable(False)
+        self.set_gravity(Gdk.Gravity.NORTH_WEST)
+
+        _, _, wa_w, _ = parent.get_workarea()
+        list_w = min(760, max(500, wa_w - 80))
+
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        frame.set_name("hist-frame")
+        self.add(frame)
+
+        self.header_label = Gtk.Label()
+        self.header_label.set_xalign(0.0)
+        self.header_label.set_name("hist-header")
+        frame.pack_start(self.header_label, False, False, 0)
+
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_shadow_type(Gtk.ShadowType.IN)
+        self.scroller.set_min_content_width(list_w)
+        self.scroller.set_min_content_height(260)
+        if hasattr(self.scroller, "set_max_content_height"):
+            self.scroller.set_max_content_height(380)
+        self.scroller.set_can_focus(False)
+        self.scroller.set_name("hist-scroller")
+        frame.pack_start(self.scroller, True, True, 0)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_activate_on_single_click(False)
+        self.listbox.set_can_focus(False)
+        self.listbox.set_name("hist-list")
+        self.listbox.connect("row-selected", self.on_row_selected)
+        self.listbox.connect("row-activated", self.on_row_activated)
+        self.scroller.add(self.listbox)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        frame.pack_start(sep, False, False, 2)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        frame.pack_start(btn_row, False, False, 0)
+
+        self.status_label = Gtk.Label()
+        self.status_label.set_xalign(0.0)
+        self.status_label.set_hexpand(True)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_label.set_name("hist-hint")
+        btn_row.pack_start(self.status_label, True, True, 0)
+
+        self.open_btn = Gtk.Button(label="열기 (Enter)")
+        self.open_btn.set_can_focus(False)
+        self.open_btn.connect("clicked", lambda _: self.open_selected())
+        btn_row.pack_start(self.open_btn, False, False, 0)
+
+        self.del_btn = Gtk.Button(label="삭제 (d)")
+        self.del_btn.set_can_focus(False)
+        self.del_btn.connect("clicked", lambda _: self.delete_selected())
+        btn_row.pack_start(self.del_btn, False, False, 0)
+
+        self.clear_temp_btn = Gtk.Button(label="임시 비우기 (t)")
+        self.clear_temp_btn.set_can_focus(False)
+        self.clear_temp_btn.connect("clicked", lambda _: self.delete_all_temp())
+        btn_row.pack_start(self.clear_temp_btn, False, False, 0)
+
+        self.clear_other_btn = Gtk.Button(label="현재 외 비우기 (x)")
+        self.clear_other_btn.set_can_focus(False)
+        self.clear_other_btn.connect("clicked", lambda _: self.delete_all_others())
+        btn_row.pack_start(self.clear_other_btn, False, False, 0)
+
+        close_btn = Gtk.Button(label="닫기 (Esc)")
+        close_btn.set_can_focus(False)
+        close_btn.connect("clicked", lambda _: self.close_history())
+        btn_row.pack_start(close_btn, False, False, 0)
+
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("destroy", self.on_closed)
+
+        self.refresh_list(initial=True)
+
+    def _entry_display(self, entry, states):
+        path = entry["path"]
+        st = states.get(path) if isinstance(states.get(path), dict) else {}
+        meta = st.get("meta") if isinstance(st.get("meta"), dict) else {}
+        title = (meta.get("title") or "").strip()
+        authors = meta.get("authors") or []
+        publisher = (meta.get("publisher") or "").strip()
+
+        if title:
+            if authors:
+                main_text = f"{title} — {authors[0]}"
+            elif publisher:
+                main_text = f"{title} — {publisher}"
+            else:
+                main_text = title
+        else:
+            main_text = entry.get("suggested_name") or os.path.basename(path)
+
+        tag = "[임시]" if entry.get("is_temp") else "[파일]"
+        url = (meta.get("url") or "").strip()
+        if url:
+            sub_text = url
+        else:
+            home = os.path.expanduser("~")
+            sub_text = path.replace(home, "~", 1) if path.startswith(home) else path
+        return tag, main_text, sub_text
+
+    def refresh_list(self, keep_idx=None, initial=False, notice=""):
+        self._rebuilding = True
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+
+        self.entries = list(reversed(self.parent.history))
+        states = load_all_states()
+        cur_key = self.parent.file_key
+        temp_count = sum(1 for e in self.entries if e.get("is_temp"))
+        other_count = sum(1 for e in self.entries if e["path"] != cur_key)
+
+        self.header_label.set_text(
+            f"읽기 기록 관리  ·  총 {len(self.entries)}개 (임시 {temp_count}개)  "
+            "—  ↑/↓ 이동 · Enter 열기 · d 삭제 · t 임시비우기 · x 현재외비우기"
+        )
+
+        if not self.entries:
+            row = Gtk.ListBoxRow()
+            row.set_selectable(False)
+            row.set_activatable(False)
+            lbl = Gtk.Label(label="저장된 읽기 기록이 없습니다.")
+            lbl.set_margin_top(28)
+            lbl.set_margin_bottom(28)
+            lbl.set_name("hist-sub")
+            row.add(lbl)
+            self.listbox.add(row)
+            self.listbox.show_all()
+            self.selected_idx = 0
+            self.open_btn.set_sensitive(False)
+            self.del_btn.set_sensitive(False)
+            self.clear_temp_btn.set_sensitive(False)
+            self.clear_other_btn.set_sensitive(False)
+            self.status_label.set_text(notice or "기록이 비어 있습니다. (p로 새 캡처 가능)")
+            self._rebuilding = False
+            GLib.idle_add(self.position_near_parent)
+            return
+
+        cur_row_idx = 0
+        for idx, entry in enumerate(self.entries):
+            is_cur = entry["path"] == cur_key
+            if is_cur:
+                cur_row_idx = idx
+            tag, main_text, sub_text = self._entry_display(entry, states)
+            prefix = "▶ " if is_cur else "   "
+
+            row = Gtk.ListBoxRow()
+            row._row_idx = idx
+            row._entry_path = entry["path"]
+            row.set_name("hist-row-current" if is_cur else "hist-row")
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.set_margin_top(6)
+            box.set_margin_bottom(6)
+            box.set_margin_start(10)
+            box.set_margin_end(10)
+
+            t_lbl = Gtk.Label(label=f"{prefix}{tag} {main_text}")
+            t_lbl.set_xalign(0.0)
+            t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            t_lbl.set_name("hist-title-current" if is_cur else "hist-title")
+            box.pack_start(t_lbl, False, False, 0)
+
+            s_lbl = Gtk.Label(label=f"     {sub_text}")
+            s_lbl.set_xalign(0.0)
+            s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            s_lbl.set_name("hist-sub")
+            box.pack_start(s_lbl, False, False, 0)
+
+            row.add(box)
+            self.listbox.add(row)
+
+        self.listbox.show_all()
+
+        if initial:
+            target_idx = cur_row_idx
+        elif keep_idx is not None:
+            target_idx = max(0, min(keep_idx, len(self.entries) - 1))
+        else:
+            target_idx = max(0, min(self.selected_idx, len(self.entries) - 1))
+
+        self.selected_idx = target_idx
+        self.open_btn.set_sensitive(True)
+        self.del_btn.set_sensitive(True)
+        self.clear_temp_btn.set_sensitive(temp_count > 0)
+        self.clear_other_btn.set_sensitive(other_count > 0)
+
+        self._rebuilding = False
+        self.select_index(target_idx)
+        self.status_label.set_text(
+            notice or "로컬 파일 삭제 시 기록만 제거되며 원본 파일은 유지됩니다."
+        )
+        GLib.idle_add(self.position_near_parent)
+
+    def select_index(self, idx):
+        if not self.entries:
+            return
+        idx = max(0, min(idx, len(self.entries) - 1))
+        self.selected_idx = idx
+        row = self.listbox.get_row_at_index(idx)
+        if row is not None:
+            self.listbox.select_row(row)
+            GLib.idle_add(self.scroll_row_into_view, row)
+
+    def scroll_row_into_view(self, row):
+        if not row or not self.get_visible():
+            return False
+        alloc = row.get_allocation()
+        vadj = self.scroller.get_vadjustment()
+        if not vadj or alloc.height <= 0:
+            return False
+        top = alloc.y
+        bottom = alloc.y + alloc.height
+        val = vadj.get_value()
+        page = vadj.get_page_size()
+        if top < val:
+            vadj.set_value(top)
+        elif bottom > val + page:
+            vadj.set_value(max(0, bottom - page))
+        return False
+
+    def on_row_selected(self, listbox, row):
+        if self._rebuilding or row is None:
+            return
+        if hasattr(row, "_row_idx"):
+            self.selected_idx = row._row_idx
+
+    def on_row_activated(self, listbox, row):
+        if row is None or not hasattr(row, "_row_idx"):
+            return
+        self.selected_idx = row._row_idx
+        self.open_selected()
+
+    def open_selected(self):
+        if not (0 <= self.selected_idx < len(self.entries)):
+            return
+        target_path = self.entries[self.selected_idx]["path"]
+        self.close_history()
+        self.parent.open_history_path(target_path)
+
+    def delete_selected(self):
+        if not (0 <= self.selected_idx < len(self.entries)):
+            return
+        entry = self.entries[self.selected_idx]
+        keep = self.selected_idx
+        removed, temp_files_del = self.parent.delete_history_paths([entry["path"]])
+        if removed:
+            if temp_files_del:
+                msg = "임시 기록 및 캐시 파일을 삭제했습니다."
+            else:
+                msg = "기록에서 삭제했습니다. (로컬 원본 파일 유지)"
+            self.refresh_list(keep_idx=keep, notice=msg)
+
+    def delete_all_temp(self):
+        targets = [e["path"] for e in self.entries if e.get("is_temp")]
+        if not targets:
+            self.status_label.set_text("삭제할 임시 캡처 기록이 없습니다.")
+            return
+        removed, temp_files_del = self.parent.delete_history_paths(targets)
+        self.refresh_list(
+            keep_idx=0,
+            notice=f"임시 기록 {removed}개(캐시 파일 {temp_files_del}개) 정리 완료",
+        )
+
+    def delete_all_others(self):
+        cur = self.parent.file_key
+        targets = [e["path"] for e in self.entries if e["path"] != cur]
+        if not targets:
+            self.status_label.set_text("현재 문서 외 다른 기록이 없습니다.")
+            return
+        removed, temp_files_del = self.parent.delete_history_paths(targets)
+        self.refresh_list(
+            keep_idx=0,
+            notice=f"현재 문서 외 {removed}개 기록 삭제 완료 (임시 파일 {temp_files_del}개 제거)",
+        )
+
+    def position_near_parent(self):
+        if not self.get_visible():
+            return False
+        wx, wy, ww, wh = self.parent.get_workarea()
+        win_w, win_h = self.get_size()
+        if win_w <= 1 or win_h <= 1:
+            _, nat = self.get_preferred_size()
+            win_w, win_h = nat.width, nat.height
+        px, py = self.parent.get_position()
+        x = min(max(wx + 12, px + 24), wx + ww - win_w - 12)
+        y = min(max(wy + 12, py + 24), wy + wh - win_h - 12)
+        self.move(int(x), int(y))
+        return False
+
+    def close_history(self):
+        self.destroy()
+
+    def on_closed(self, widget):
+        self.parent.history_win = None
+        self.parent.present()
+        GLib.idle_add(self.parent.clear_selection)
+
+    def on_key_press(self, widget, event):
+        k = event.keyval
+        if k in (Gdk.KEY_Escape, Gdk.KEY_m, Gdk.KEY_M, Gdk.KEY_q, Gdk.KEY_Q):
+            self.close_history()
+            return True
+        if k in (Gdk.KEY_Up, Gdk.KEY_k, Gdk.KEY_K):
+            self.select_index(self.selected_idx - 1)
+            return True
+        if k in (Gdk.KEY_Down, Gdk.KEY_j, Gdk.KEY_J):
+            self.select_index(self.selected_idx + 1)
+            return True
+        if k == Gdk.KEY_Home:
+            self.select_index(0)
+            return True
+        if k == Gdk.KEY_End:
+            self.select_index(len(self.entries) - 1)
+            return True
+        if k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            self.open_selected()
+            return True
+        if k in (Gdk.KEY_d, Gdk.KEY_D, Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+            self.delete_selected()
+            return True
+        if k in (Gdk.KEY_t, Gdk.KEY_T):
+            self.delete_all_temp()
+            return True
+        if k in (Gdk.KEY_x, Gdk.KEY_X):
+            self.delete_all_others()
+            return True
+        return True
 
 
 class TxtMagnifier(Gtk.Window):
@@ -381,6 +2781,7 @@ class TxtMagnifier(Gtk.Window):
         width_arg=None,
         no_overlap_arg=False,
         reset_arg=False,
+        no_lookup_arg=False,
         corner_arg=DEFAULT_CORNER,
         is_temp=False,
         suggested_name=None,
@@ -394,12 +2795,18 @@ class TxtMagnifier(Gtk.Window):
         self.font_size = DEFAULT_FONT_SIZE
         self.overlap = DEFAULT_OVERLAP
         self.lines_per_view = BASE_LINES
+        self.no_lookup = no_lookup_arg
         self.corner = corner_arg if corner_arg in CORNER_NAMES else DEFAULT_CORNER
         self.file_key = ""
         self.is_temp = False
         self.suggested_name = ""
         self.raw_text = ""
         self.paragraphs = []
+        self.book_meta = None
+        self.meta_searching = False
+        self.info_win = None
+        self.history_win = None
+        self.current_removed_from_history = False
         self._last_alloc_size = (0, 0)
         self.is_iconified = False
         self._ipc_sock = None
@@ -549,6 +2956,488 @@ class TxtMagnifier(Gtk.Window):
     def step(self):
         return max(1, self.lines_per_view - self.overlap)
 
+    def get_full_citation_text(self):
+        meta = self.book_meta or {}
+        title = meta.get("title") or ""
+        subtitle = meta.get("subtitle") or ""
+        authors = meta.get("authors") or []
+        book_ref = meta.get("book_ref") if isinstance(meta.get("book_ref"), dict) else None
+        if title:
+            full_t = f"{title}: {subtitle}" if subtitle else title
+            base = f"{full_t} — {', '.join(authors)}" if authors else full_t
+        else:
+            base = self.suggested_name
+        if book_ref and book_ref.get("title"):
+            br_a = ", ".join(book_ref.get("authors") or [])
+            br_txt = f"{book_ref['title']} — {br_a}" if br_a else book_ref["title"]
+            return f"{base} (원전: {br_txt})"
+        return base
+
+    def get_hover_title_text(self):
+        meta = self.book_meta or {}
+        title = meta.get("title") or ""
+        authors = meta.get("authors") or []
+        publisher = meta.get("publisher") or ""
+        book_ref = meta.get("book_ref") if isinstance(meta.get("book_ref"), dict) else None
+        if title:
+            if authors:
+                base = f"{title} — {authors[0]}"
+            elif publisher:
+                base = f"{title} — {publisher}"
+            else:
+                base = title
+        else:
+            base = self.suggested_name
+        if book_ref and book_ref.get("title"):
+            br_a = (book_ref.get("authors") or [""])[0]
+            br_short = f"{book_ref['title']} ({br_a})" if br_a else book_ref["title"]
+            return f"{base}  [원전: {br_short}]"
+        return base
+
+    def get_suggested_save_name(self):
+        meta = self.book_meta or {}
+        title = meta.get("title") or ""
+        authors = meta.get("authors") or []
+        if title:
+            base = f"{title} - {authors[0]}" if authors else title
+            return sanitize_filename(base, max_len=65) + ".txt"
+        return self.suggested_name
+
+    def get_saved_page_url(self):
+        url = (self.book_meta or {}).get("url") or ""
+        if not url and self.file_key:
+            saved = load_all_states().get(self.file_key) or {}
+            if isinstance(saved, dict) and isinstance(saved.get("meta"), dict):
+                url = saved["meta"].get("url") or ""
+        return url if url.startswith(("http://", "https://")) else ""
+
+    def is_book_txt_source(self):
+        if self.is_temp:
+            return False
+        if self.file_key:
+            try:
+                temp_root = os.path.abspath(os.path.realpath(TEMP_DIR))
+                if os.path.commonpath([self.file_key, temp_root]) == temp_root:
+                    return False
+            except Exception:
+                pass
+            if os.path.splitext(self.file_key)[1].lower() != ".txt":
+                return False
+        if self.get_saved_page_url():
+            return False
+        meta_src = (self.book_meta or {}).get("source") or ""
+        if not meta_src and self.file_key:
+            saved = load_all_states().get(self.file_key) or {}
+            if isinstance(saved, dict) and isinstance(saved.get("meta"), dict):
+                meta_src = saved["meta"].get("source") or ""
+        if meta_src in ("page", "page_source", "skipped_nonbook"):
+            return False
+        return True
+
+    def start_metadata_lookup(self, force=False):
+        target_key = self.file_key
+        raw_snapshot = self.raw_text
+        saved_url = self.get_saved_page_url()
+
+        # A. 웹 URL 출처 문서: 도서 DB(Open Library/Google Books)는 절대 조회하지 않고 원본 URL 소스만 재추출
+        if saved_url:
+            if not force or self.meta_searching:
+                return
+            self.meta_searching = True
+            self.refresh_status()
+            if self.info_win and self.info_win.get_visible():
+                self.info_win.refresh_content()
+            else:
+                self.flash_status("웹 페이지 소스 재추출 중...", 4000)
+
+            hint_name = self.suggested_name or os.path.basename(target_key)
+
+            def _web_worker():
+                err_str = "웹 페이지 소스에서 제목·저자를 찾지 못함"
+                try:
+                    res = extract_page_and_source_metadata(
+                        raw_snapshot, hint_name, page_url=saved_url, allow_net=True
+                    )
+                except Exception as e:
+                    res = None
+                    err_str = f"페이지 소스 조회 오류: {e}"
+
+                if not res:
+                    res = {
+                        "v": 2,
+                        "status": "none",
+                        "title": "",
+                        "subtitle": "",
+                        "authors": [],
+                        "publisher": _domain_from_url(saved_url),
+                        "year": "",
+                        "url": saved_url,
+                        "source": "page",
+                        "query": "",
+                        "candidates": [],
+                        "error": err_str,
+                    }
+                else:
+                    res["v"] = 2
+                    res["url"] = res.get("url") or saved_url
+                    old_br = ((load_all_states().get(target_key) or {}).get("meta") or {}).get("book_ref")
+                    if isinstance(old_br, dict) and old_br.get("title"):
+                        res["book_ref"] = old_br
+                save_file_state(target_key, meta=res)
+                GLib.idle_add(self.on_metadata_lookup_done, target_key, res, force)
+
+            threading.Thread(target=_web_worker, daemon=True).start()
+            return
+
+        # B. URL 없는 캡처·비도서(.txt 외) 파일: 도서 DB 스캔 생략 (로컬 헤더만 즉시 확인)
+        if not self.is_book_txt_source():
+            local_meta = extract_local_metadata(raw_snapshot)
+            if local_meta:
+                local_meta["v"] = 2
+                self.book_meta = local_meta
+            else:
+                self.book_meta = {
+                    "v": 2,
+                    "status": "none",
+                    "title": "",
+                    "subtitle": "",
+                    "authors": [],
+                    "publisher": "",
+                    "year": "",
+                    "url": "",
+                    "source": "skipped_nonbook",
+                    "query": "",
+                    "candidates": [],
+                    "error": "웹 캡처·비도서 파일은 자동 도서 검색을 생략합니다 (b로 도서 DB 수동 검색 · e로 직접 입력)",
+                }
+            save_file_state(target_key, meta=self.book_meta)
+            self.meta_searching = False
+            self.update_window_title()
+            self.refresh_status()
+            if self.info_win and self.info_win.get_visible():
+                self.info_win.refresh_content()
+            elif force:
+                self.flash_status("도서 .txt 외 파일 — 도서 DB 검색 생략", 1800)
+            return
+
+        # C. 로컬 도서 .txt 파일: 로컬 헤더 확인 -> 개인 메모 보호 -> 도서 DB 검색
+        if not force:
+            local_meta = extract_local_metadata(raw_snapshot)
+            if local_meta:
+                local_meta["v"] = 2
+                self.book_meta = local_meta
+                self.meta_searching = False
+                save_file_state(target_key, meta=local_meta)
+                self.update_window_title()
+                self.refresh_status()
+                return
+
+            if self.no_lookup:
+                self.book_meta = {
+                    "v": 2,
+                    "status": "none",
+                    "title": "",
+                    "subtitle": "",
+                    "authors": [],
+                    "publisher": "",
+                    "year": "",
+                    "source": "skipped_flag",
+                    "query": "",
+                    "candidates": [],
+                    "error": "",
+                }
+                self.meta_searching = False
+                self.refresh_status()
+                return
+
+            if len(raw_snapshot.strip()) < MIN_AUTO_LOOKUP_CHARS:
+                self.book_meta = {
+                    "v": 2,
+                    "status": "none",
+                    "title": "",
+                    "subtitle": "",
+                    "authors": [],
+                    "publisher": "",
+                    "year": "",
+                    "source": "skipped_short",
+                    "query": "",
+                    "candidates": [],
+                    "error": "",
+                }
+                self.meta_searching = False
+                self.refresh_status()
+                return
+
+        if self.meta_searching:
+            return
+        if force:
+            self.book_meta = None
+        self.meta_searching = True
+        self.update_window_title()
+        self.refresh_status()
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.refresh_content()
+        elif force:
+            self.flash_status("도서 출처 재검색 중...", 5000)
+
+        hint_name = self.suggested_name or os.path.basename(target_key)
+
+        def _worker():
+            try:
+                result = lookup_book_metadata_web(raw_snapshot, filename_hint=hint_name)
+            except Exception as e:
+                result = {
+                    "status": "none",
+                    "title": "",
+                    "subtitle": "",
+                    "authors": [],
+                    "publisher": "",
+                    "year": "",
+                    "source": "none",
+                    "query": "",
+                    "candidates": [],
+                    "error": f"검색 예외: {e}",
+                }
+            if isinstance(result, dict):
+                result["v"] = 2
+            save_file_state(target_key, meta=result)
+            GLib.idle_add(self.on_metadata_lookup_done, target_key, result, force)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def on_metadata_lookup_done(self, target_key, result, was_forced):
+        if target_key != self.file_key:
+            return False
+        self.meta_searching = False
+        self.book_meta = result
+        self.update_window_title()
+        self.refresh_status()
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.refresh_content()
+        elif was_forced:
+            cands = result.get("candidates") or []
+            if result.get("title"):
+                self.flash_status(f"출처 확인: {self.get_hover_title_text()}", 2000)
+            elif cands:
+                self.flash_status(f"후보 {len(cands)}개 찾음 (i 눌러 선택)", 2200)
+            else:
+                self.flash_status("일치하는 출처 정보 없음", 1600)
+        return False
+
+    def show_info_window(self):
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.destroy()
+            self.info_win = None
+        if self.history_win and self.history_win.get_visible():
+            self.history_win.destroy()
+            self.history_win = None
+            return
+        self.hover_bottom = False
+        self.sync_status_visibility()
+        has_result = bool(
+            self.book_meta and (self.book_meta.get("title") or self.book_meta.get("candidates"))
+        )
+        # 도서 .txt 파일일 때만 미조회 시 자동 라이브러리 검색
+        if self.is_book_txt_source() and not self.meta_searching and not has_result:
+            self.start_metadata_lookup(force=True)
+        self.info_win = InfoDialogWindow(self)
+        self.info_win.show_all()
+        self.info_win.position_near_parent()
+        self.info_win.present()
+
+    def get_current_focus_text(self):
+        if not self.raw_text:
+            return ""
+        off = 0
+        if self.line_offsets and 0 <= self.index < len(self.line_offsets):
+            off = self.line_offsets[self.index]
+        start = max(0, off - 250)
+        end = min(len(self.raw_text), off + 2200)
+        return self.raw_text[start:end]
+
+    def start_book_excerpt_lookup(self):
+        if self.meta_searching:
+            return
+        target_key = self.file_key
+        raw_snapshot = self.raw_text
+        focus_snapshot = self.get_current_focus_text()
+        saved_url = self.get_saved_page_url()
+        is_web_or_nonbook = bool(saved_url or not self.is_book_txt_source())
+        base_meta = dict(self.book_meta or {}) if is_web_or_nonbook else None
+        hint_name = "" if is_web_or_nonbook else (self.suggested_name or os.path.basename(target_key))
+
+        self.meta_searching = True
+        self.refresh_status()
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.refresh_content()
+        else:
+            self.flash_status("원전 도서 DB 검색 중...", 5000)
+
+        def _book_worker():
+            try:
+                res = lookup_book_metadata_web(
+                    raw_snapshot,
+                    filename_hint=hint_name,
+                    focus_text=focus_snapshot,
+                    include_quotes=True,
+                )
+            except Exception as e:
+                res = {
+                    "status": "none",
+                    "title": "",
+                    "subtitle": "",
+                    "authors": [],
+                    "publisher": "",
+                    "year": "",
+                    "source": "none",
+                    "query": "",
+                    "candidates": [],
+                    "error": f"도서 검색 예외: {e}",
+                }
+
+            if is_web_or_nonbook and base_meta and (base_meta.get("title") or saved_url):
+                merged = dict(base_meta)
+                merged["v"] = 2
+                if saved_url:
+                    merged["url"] = merged.get("url") or saved_url
+                merged["query"] = res.get("query") or merged.get("query") or ""
+                if res.get("status") == "ok" and res.get("title"):
+                    merged["book_ref"] = {
+                        "title": res.get("title") or "",
+                        "subtitle": res.get("subtitle") or "",
+                        "authors": res.get("authors") or [],
+                        "publisher": res.get("publisher") or "",
+                        "year": res.get("year") or "",
+                        "source": res.get("source") or "openlibrary",
+                    }
+                    merged["candidates"] = []
+                    merged["error"] = ""
+                elif res.get("candidates"):
+                    merged["candidates"] = res["candidates"]
+                    merged["error"] = res.get("error") or ""
+                else:
+                    merged["candidates"] = []
+                    merged["error"] = res.get("error") or "일치하는 원전 도서를 찾지 못했습니다"
+                final_res = merged
+            else:
+                res["v"] = 2
+                if saved_url:
+                    res["url"] = saved_url
+                final_res = res
+
+            save_file_state(target_key, meta=final_res)
+            GLib.idle_add(self.on_metadata_lookup_done, target_key, final_res, True)
+
+        threading.Thread(target=_book_worker, daemon=True).start()
+
+    def force_book_lookup_and_show(self):
+        self.start_book_excerpt_lookup()
+        if not (self.info_win and self.info_win.get_visible()):
+            self.show_info_window()
+        else:
+            self.info_win.refresh_content()
+
+    def force_research_and_show(self):
+        if not self.is_book_txt_source() and not self.get_saved_page_url():
+            self.start_metadata_lookup(force=True)
+            return
+        self.start_metadata_lookup(force=True)
+        if not (self.info_win and self.info_win.get_visible()):
+            self.show_info_window()
+        else:
+            self.info_win.refresh_content()
+
+    def show_history_window(self):
+        if self.history_win and self.history_win.get_visible():
+            self.history_win.destroy()
+            self.history_win = None
+            return
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.destroy()
+            self.info_win = None
+        self.hover_bottom = False
+        self.sync_status_visibility()
+        self.history_win = HistoryDialogWindow(self)
+        self.history_win.show_all()
+        self.history_win.position_near_parent()
+        self.history_win.present()
+
+    def open_history_path(self, target_path):
+        abs_p = os.path.abspath(os.path.realpath(target_path))
+        if abs_p == self.file_key:
+            return
+        for idx, entry in enumerate(self.history):
+            if entry["path"] == abs_p and os.path.isfile(abs_p):
+                self.save_state()
+                self.switch_to_history_index(idx, "기록 열기")
+                return
+        self.flash_status("파일을 찾을 수 없습니다", 1600)
+
+    def delete_history_paths(self, paths_to_delete):
+        target_set = {os.path.abspath(os.path.realpath(x)) for x in paths_to_delete if x}
+        if not target_set:
+            return 0, 0
+
+        temp_root = os.path.abspath(os.path.realpath(TEMP_DIR))
+        removed_entries = []
+        kept = []
+        for entry in self.history:
+            if entry["path"] in target_set:
+                removed_entries.append(entry)
+            else:
+                kept.append(entry)
+
+        if not removed_entries:
+            return 0, 0
+
+        temp_files_deleted = 0
+        for entry in removed_entries:
+            fpath = entry["path"]
+            if entry.get("is_temp"):
+                try:
+                    if os.path.commonpath([fpath, temp_root]) == temp_root and os.path.isfile(fpath):
+                        os.remove(fpath)
+                        temp_files_deleted += 1
+                except Exception:
+                    pass
+
+        delete_file_states([e["path"] for e in removed_entries])
+
+        self.history = kept
+        save_history(self.history)
+
+        if self.last_switched_entry and self.last_switched_entry.get("path") in target_set:
+            self.last_switched_entry = None
+
+        cur_deleted = self.file_key in target_set
+        if cur_deleted:
+            if self.history:
+                next_idx = len(self.history) - 1
+                self.hist_pos = next_idx
+                nxt = self.history[next_idx]
+                self.load_file(
+                    nxt["path"],
+                    is_temp=nxt["is_temp"],
+                    suggested_name=nxt["suggested_name"],
+                    no_overlap_arg=False,
+                    reset_arg=False,
+                )
+            else:
+                self.hist_pos = -1
+                self.current_removed_from_history = True
+        else:
+            new_pos = -1
+            for i, e in enumerate(self.history):
+                if e["path"] == self.file_key:
+                    new_pos = i
+                    break
+            self.hist_pos = new_pos
+
+        return len(removed_entries), temp_files_deleted
+
+    def update_window_title(self):
+        self.set_title(f"TXM - {self.get_hover_title_text()}")
+
     def start_ipc_server(self):
         try:
             os.makedirs(os.path.dirname(SOCK_FILE), exist_ok=True)
@@ -608,6 +3497,12 @@ class TxtMagnifier(Gtk.Window):
         return False
 
     def hide_popup(self):
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.destroy()
+            self.info_win = None
+        if self.history_win and self.history_win.get_visible():
+            self.history_win.destroy()
+            self.history_win = None
         self.save_state()
         self.hover_bottom = False
         self.flash_active = False
@@ -740,21 +3635,17 @@ class TxtMagnifier(Gtk.Window):
             else None
         )
 
-        if prev_entry and prev_entry["path"] == abs_path:
-            self.history[self.hist_pos] = entry
-            if self.last_switched_entry is None and self.hist_pos > 0:
-                self.last_switched_entry = self.history[self.hist_pos - 1]
-        else:
-            if 0 <= self.hist_pos < len(self.history):
-                self.history = self.history[: self.hist_pos + 1]
-            self.history.append(entry)
-            if len(self.history) > MAX_HISTORY:
-                self.history = self.history[-MAX_HISTORY:]
-            self.hist_pos = len(self.history) - 1
-            if prev_entry:
-                self.last_switched_entry = prev_entry
-            elif self.hist_pos > 0:
-                self.last_switched_entry = self.history[self.hist_pos - 1]
+        # 동일 경로가 이전 기록에 있으면 제거 후 최신 위치로 이동 (중복 방지)
+        self.history = [e for e in self.history if e["path"] != abs_path]
+        self.history.append(entry)
+        if len(self.history) > MAX_HISTORY:
+            self.history = self.history[-MAX_HISTORY:]
+        self.hist_pos = len(self.history) - 1
+
+        if prev_entry and prev_entry["path"] != abs_path:
+            self.last_switched_entry = prev_entry
+        elif self.last_switched_entry is None and self.hist_pos > 0:
+            self.last_switched_entry = self.history[self.hist_pos - 1]
 
         save_history(self.history)
 
@@ -769,7 +3660,9 @@ class TxtMagnifier(Gtk.Window):
         self.file_key = os.path.abspath(os.path.realpath(filepath))
         self.is_temp = is_temp
         self.suggested_name = suggested_name or os.path.basename(self.file_key)
-        self.set_title(f"TXM - {self.suggested_name}")
+        self.book_meta = None
+        self.meta_searching = False
+        self.current_removed_from_history = False
 
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             self.raw_text = f.read().replace("\r\n", "\n").replace("\r", "\n")
@@ -778,7 +3671,10 @@ class TxtMagnifier(Gtk.Window):
             self.raw_text.split("\n") if self.raw_text else ["(빈 파일입니다)"]
         )
 
-        saved = {} if reset_arg else load_all_states().get(self.file_key, {})
+        all_saved = load_all_states()
+        saved_entry = all_saved.get(self.file_key, {})
+        saved = {} if reset_arg else saved_entry
+
         saved_font = int(saved.get("font_size", self.font_size))
         saved_font = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, saved_font))
         while saved_font > MIN_FONT_SIZE and not self.single_line_fits(saved_font):
@@ -791,9 +3687,21 @@ class TxtMagnifier(Gtk.Window):
             self.overlap = int(saved.get("overlap", self.overlap))
         initial_offset = 0 if reset_arg else int(saved.get("offset", 0))
 
+        # 캐시된 출처 메타데이터 복원 (없으면 1회 백그라운드 검색)
+        cached_meta = saved_entry.get("meta") if isinstance(saved_entry, dict) else None
+        if isinstance(cached_meta, dict) and (
+            cached_meta.get("v") == 2
+            or cached_meta.get("source") in ("local", "manual", "selected")
+        ):
+            self.book_meta = cached_meta
+
+        self.update_window_title()
         self.apply_css()
         self.rebuild_visual_lines(keep_char_offset=initial_offset)
         self.update_view()
+
+        if self.book_meta is None:
+            self.start_metadata_lookup(force=False)
 
     def switch_to_history_index(self, target_idx, label_prefix):
         prev_entry = (
@@ -813,7 +3721,7 @@ class TxtMagnifier(Gtk.Window):
             no_overlap_arg=False,
             reset_arg=False,
         )
-        self.flash_status(f"{label_prefix}: {entry['suggested_name']}", 1800)
+        self.flash_status(f"{label_prefix}: {self.get_hover_title_text()}", 1800)
 
     def go_back(self):
         self.save_state()
@@ -865,7 +3773,7 @@ class TxtMagnifier(Gtk.Window):
             Gtk.main_iteration()
         time.sleep(0.15)
 
-        new_file, new_suggested = capture_from_crosshair()
+        new_file, new_suggested = capture_from_crosshair(allow_net=not self.no_lookup)
 
         if new_file:
             self.push_history_entry(new_file, True, new_suggested)
@@ -886,7 +3794,7 @@ class TxtMagnifier(Gtk.Window):
         GLib.idle_add(self.clear_selection)
 
         if new_file:
-            self.flash_status(f"불러옴: {new_suggested}", 1800)
+            self.flash_status(f"불러옴: {self.get_hover_title_text()}", 1800)
 
     def apply_css(self):
         css = f"""
@@ -930,6 +3838,94 @@ class TxtMagnifier(Gtk.Window):
         }}
         #mag-shortcuts {{
             color: #666666;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 9pt;
+        }}
+        #info-frame {{
+            background-color: #ffffff;
+            border: 2px solid #222222;
+            padding: 20px 24px;
+        }}
+        #info-header {{
+            color: #666666;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 9.5pt;
+            font-weight: 600;
+        }}
+        #info-title {{
+            color: #000000;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 14pt;
+            font-weight: 700;
+            caret-color: transparent;
+        }}
+        #info-body {{
+            color: #222222;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 10.5pt;
+            caret-color: transparent;
+        }}
+        #info-hint {{
+            color: #666666;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 9pt;
+        }}
+        #cand-header {{
+            color: #222222;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 10pt;
+            font-weight: 700;
+            margin-top: 4px;
+        }}
+        #cand-btn {{
+            background-color: #f7f7f7;
+            border: 1px solid #cccccc;
+            padding: 6px 10px;
+        }}
+        #cand-btn:hover {{
+            background-color: #e9f2fc;
+            border-color: #4a90e2;
+        }}
+        #hist-frame {{
+            background-color: #ffffff;
+            border: 2px solid #222222;
+            padding: 18px 22px;
+        }}
+        #hist-header {{
+            color: #333333;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 10pt;
+            font-weight: 700;
+        }}
+        #hist-scroller, #hist-list {{
+            background-color: #ffffff;
+        }}
+        #hist-list row {{
+            background-color: #ffffff;
+            border-bottom: 1px solid #eeeeee;
+        }}
+        #hist-list row:selected {{
+            background-color: #dbeafe;
+        }}
+        #hist-title {{
+            color: #111111;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 11pt;
+            font-weight: 500;
+        }}
+        #hist-title-current {{
+            color: #000000;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 11pt;
+            font-weight: 700;
+        }}
+        #hist-sub {{
+            color: #666666;
+            font-family: "Noto Serif", "Noto Serif CJK KR", serif;
+            font-size: 8.5pt;
+        }}
+        #hist-hint {{
+            color: #555555;
             font-family: "Noto Serif", "Noto Serif CJK KR", serif;
             font-size: 9pt;
         }}
@@ -989,9 +3985,16 @@ class TxtMagnifier(Gtk.Window):
         self.index = min(new_idx, max(0, len(self.visual_lines) - 1))
 
     def save_state(self):
+        if self.current_removed_from_history:
+            return
         if self.file_key and self.line_offsets:
             offset = self.line_offsets[self.index]
-            save_file_state(self.file_key, offset, self.font_size, self.overlap)
+            save_file_state(
+                self.file_key,
+                offset=offset,
+                font_size=self.font_size,
+                overlap=self.overlap,
+            )
 
     def refresh_status(self):
         start_line = self.index + 1
@@ -999,9 +4002,17 @@ class TxtMagnifier(Gtk.Window):
         total = len(self.visual_lines)
         ov_text = "겹침:1" if self.overlap else "겹침:없음"
         temp_tag = "[임시] " if self.is_temp else ""
+        cands = (self.book_meta or {}).get("candidates") or []
+        if self.meta_searching:
+            search_tag = " (출처 검색 중...)"
+        elif cands:
+            search_tag = f" (후보 {len(cands)}개 · i 선택)"
+        else:
+            search_tag = ""
         notice = f"   [{self.flash_msg}]" if self.flash_msg else ""
         self.status.set_text(
-            f"{temp_tag}{self.suggested_name}  ·  {start_line}–{end_line} / {total}줄 "
+            f"{temp_tag}{self.get_hover_title_text()}{search_tag}  ·  "
+            f"{start_line}–{end_line} / {total}줄 "
             f"({self.font_size}pt · {ov_text} · {CORNER_NAMES[self.corner]}){notice}"
         )
 
@@ -1088,7 +4099,7 @@ class TxtMagnifier(Gtk.Window):
         )
         dialog.set_do_overwrite_confirmation(True)
         dialog.set_current_folder(self.last_save_dir)
-        dialog.set_current_name(self.suggested_name)
+        dialog.set_current_name(self.get_suggested_save_name())
 
         txt_filter = Gtk.FileFilter()
         txt_filter.set_name("텍스트 파일 (*.txt)")
@@ -1119,9 +4130,9 @@ class TxtMagnifier(Gtk.Window):
                     f.write(self.raw_text)
                 self.last_save_dir = os.path.dirname(saved_dest)
                 self.suggested_name = os.path.basename(saved_dest)
-                self.set_title(f"TXM - {self.suggested_name}")
                 self.file_key = os.path.abspath(os.path.realpath(saved_dest))
                 self.is_temp = False
+                self.update_window_title()
                 if 0 <= self.hist_pos < len(self.history):
                     self.history[self.hist_pos] = {
                         "path": self.file_key,
@@ -1129,7 +4140,13 @@ class TxtMagnifier(Gtk.Window):
                         "suggested_name": self.suggested_name,
                     }
                     save_history(self.history)
-                self.save_state()
+                save_file_state(
+                    self.file_key,
+                    offset=self.line_offsets[self.index] if self.line_offsets else 0,
+                    font_size=self.font_size,
+                    overlap=self.overlap,
+                    meta=self.book_meta,
+                )
                 self.flash_status(f"저장됨: {self.suggested_name}", 2200)
             except Exception as e:
                 show_error_dialog(f"파일 저장 중 오류가 발생했습니다:\n{e}")
@@ -1159,6 +4176,12 @@ class TxtMagnifier(Gtk.Window):
         self.flash_status(notice)
 
     def quit_app(self):
+        if self.info_win and self.info_win.get_visible():
+            self.info_win.destroy()
+            self.info_win = None
+        if self.history_win and self.history_win.get_visible():
+            self.history_win.destroy()
+            self.history_win = None
         self.save_state()
         self.stop_ipc_server()
         Gtk.main_quit()
@@ -1171,6 +4194,7 @@ class TxtMagnifier(Gtk.Window):
     def on_key_press(self, widget, event):
         k = event.keyval
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
 
         if ctrl:
             if k in (Gdk.KEY_c, Gdk.KEY_C):
@@ -1188,6 +4212,15 @@ class TxtMagnifier(Gtk.Window):
             if k in (Gdk.KEY_h, Gdk.KEY_H):
                 self.hide_popup()
                 return True
+            if k in (Gdk.KEY_m, Gdk.KEY_M):
+                self.show_history_window()
+                return True
+            if k in (Gdk.KEY_i, Gdk.KEY_I):
+                self.show_info_window()
+                return True
+            if k in (Gdk.KEY_r, Gdk.KEY_R):
+                self.force_research_and_show()
+                return True
             if k in (Gdk.KEY_q, Gdk.KEY_Q):
                 self.quit_app()
                 return True
@@ -1195,8 +4228,20 @@ class TxtMagnifier(Gtk.Window):
 
         if k in (Gdk.KEY_Escape, Gdk.KEY_q, Gdk.KEY_Q):
             self.quit_app()
+        elif k in (Gdk.KEY_i, Gdk.KEY_I):
+            if shift:
+                self.force_research_and_show()
+            else:
+                self.show_info_window()
+        elif k in (Gdk.KEY_r, Gdk.KEY_R):
+            if shift:
+                self.force_book_lookup_and_show()
+            else:
+                self.force_research_and_show()
         elif k in (Gdk.KEY_h, Gdk.KEY_H):
             self.hide_popup()
+        elif k in (Gdk.KEY_m, Gdk.KEY_M):
+            self.show_history_window()
         elif k in (Gdk.KEY_1, Gdk.KEY_KP_1):
             self.set_corner("tl")
         elif k in (Gdk.KEY_2, Gdk.KEY_KP_2):
@@ -1236,7 +4281,7 @@ class TxtMagnifier(Gtk.Window):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="고정 창 팝업 텍스트 확대기 + 웹 리더 캡처 (txm)")
+    parser = argparse.ArgumentParser(description="고정 창 팝업 텍스트 확대기 + 웹 리더 캡처 (~/.local/bin/txm)")
     parser.add_argument(
         "file", nargs="?", default=None, help="열 텍스트 파일 경로 (생략 시 십자선 창 캡처 실행)"
     )
@@ -1248,6 +4293,18 @@ def main():
     )
     parser.add_argument(
         "-n", "--no-overlap", action="store_true", help="페이지 전환 시 줄 겹침 없이 실행"
+    )
+    parser.add_argument(
+        "-L", "--no-lookup", action="store_true", help="자동 도서 제목·저자 웹 검색 비활성화"
+    )
+    parser.add_argument(
+        "--debug-lookup", action="store_true", help="터미널에서 도서 검색 과정과 오류 원인 출력"
+    )
+    parser.add_argument(
+        "--debug-url", default=None, help="터미널에서 지정한 웹 URL의 HTML 제목·저자 추출 테스트"
+    )
+    parser.add_argument(
+        "--debug-pick", action="store_true", help="십자선 탭 클릭 좌표·전환 여부 진단"
     )
     parser.add_argument(
         "-w", "--width", type=int, default=None, help="텍스트 영역 가로 폭(px, 기본 1280)"
@@ -1268,10 +4325,58 @@ def main():
     suggested_name = None
     target_file = args.file
 
+    if args.debug_pick:
+        print("십자선이 뜨면 전환할 브라우저 탭을 클릭하세요...")
+        sel = run_cmd(["xdotool", "selectwindow"], timeout=60)
+        if not sel or not sel.stdout.strip():
+            print("취소됨")
+            sys.exit(1)
+        wid = sel.stdout.strip().splitlines()[0].strip()
+        mouse = parse_shell_kv((run_cmd(["xdotool", "getmouselocation", "--shell"]) or type("R", (), {"stdout": ""})()).stdout)
+        geom = parse_shell_kv((run_cmd(["xdotool", "getwindowgeometry", "--shell", wid]) or type("R", (), {"stdout": ""})()).stdout)
+        cls = (run_cmd(["xdotool", "getwindowclassname", wid]) or type("R", (), {"stdout": ""})()).stdout.strip()
+        t0 = (run_cmd(["xdotool", "getwindowname", wid]) or type("R", (), {"stdout": ""})()).stdout.strip()
+        time.sleep(0.12)
+        run_cmd(["xdotool", "windowactivate", "--sync", wid], timeout=3)
+        run_cmd(["xdotool", "windowfocus", "--sync", wid], timeout=2)
+        time.sleep(0.20)
+        is_ff, is_br, cls_eff = detect_browser_kind(wid, cls, t0)
+        clicked, t1, rel_y = switch_browser_tab_at_click(wid, mouse, geom, t0) if is_br else (False, t0, None)
+        print(f"wid={wid} class={cls_eff!r} is_ff={is_ff} is_br={is_br}")
+        print(f"mouse=({mouse.get('X')}, {mouse.get('Y')}) geom_top_left={get_window_top_left(wid, geom)} rel_y={rel_y}")
+        print(f"tab_clicked={clicked}")
+        print(f"before_title={t0!r}")
+        print(f"after_title ={t1!r}")
+        sys.exit(0)
+
+    if args.debug_url:
+        clean = strip_tracking_params(args.debug_url)
+        print(f"URL: {clean}")
+        print(f"프록시: {detect_proxy_url() or '직접 연결'}")
+        info = fetch_html_source_metadata(clean)
+        print("HTML 추출 결과:", json.dumps(info, ensure_ascii=False, indent=2))
+        sys.exit(0)
+
+    if args.debug_lookup:
+        if not target_file or not os.path.isfile(target_file):
+            print("사용법: txm --debug-lookup 파일경로.txt")
+            sys.exit(1)
+        with open(target_file, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read().replace("\r\n", "\n").replace("\r", "\n")
+        print(f"파일: {target_file} ({len(txt.strip()):,}자)")
+        print(f"프록시: {detect_proxy_url() or '직접 연결'}")
+        local = extract_local_metadata(txt)
+        if local:
+            print("로컬 헤더 감지:", local)
+        snips = extract_search_snippets(txt, max_snippets=3)
+        print("추출 문구:", snips)
+        res = lookup_book_metadata_web(txt, filename_hint=os.path.basename(target_file))
+        print("최종 결과:", json.dumps(res, ensure_ascii=False, indent=2))
+        sys.exit(0)
+
     if args.toggle:
         if send_ipc_command("toggle"):
             sys.exit(0)
-        # 실행 중인 팝업이 없으면 최근 읽던 문서를 바로 복원
         hist = load_history()
         if hist:
             last = hist[-1]
@@ -1279,12 +4384,12 @@ def main():
             is_temp = last["is_temp"]
             suggested_name = last["suggested_name"]
         else:
-            target_file, suggested_name = capture_from_crosshair()
+            target_file, suggested_name = capture_from_crosshair(allow_net=not args.no_lookup)
             if not target_file:
                 sys.exit(0)
             is_temp = True
     elif args.pick or target_file is None:
-        target_file, suggested_name = capture_from_crosshair()
+        target_file, suggested_name = capture_from_crosshair(allow_net=not args.no_lookup)
         if not target_file:
             sys.exit(0)
         is_temp = True
@@ -1294,6 +4399,7 @@ def main():
         width_arg=args.width,
         no_overlap_arg=args.no_overlap,
         reset_arg=args.reset,
+        no_lookup_arg=args.no_lookup,
         corner_arg=args.loc,
         is_temp=is_temp,
         suggested_name=suggested_name,
