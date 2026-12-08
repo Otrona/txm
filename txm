@@ -1448,6 +1448,23 @@ def http_get_json(url, timeout=LOOKUP_TIMEOUT):
         return json.loads(raw)
 
 
+CLASS_MARKER_RE = r"\[\.[A-Za-z][A-Za-z0-9_-]*(?:[ \t]*\.[A-Za-z][A-Za-z0-9_-]*)*\]"
+_MARKER_ONLY_LINE_RE = re.compile(rf"^[ \t]*(?:{CLASS_MARKER_RE}[ \t]*)+\n", re.MULTILINE)
+_MARKER_LINE_START_RE = re.compile(rf"^[ \t]*(?:{CLASS_MARKER_RE})+[ \t]+", re.MULTILINE)
+_MARKER_SURROUNDED_RE = re.compile(rf"[ \t]+(?:{CLASS_MARKER_RE})+[ \t]+")
+_MARKER_ANY_RE = re.compile(CLASS_MARKER_RE)
+
+
+def strip_display_markers(text):
+    if not text or "[." not in text:
+        return text
+    text = _MARKER_ONLY_LINE_RE.sub("", text)
+    text = _MARKER_LINE_START_RE.sub("", text)
+    text = _MARKER_SURROUNDED_RE.sub(" ", text)
+    text = _MARKER_ANY_RE.sub("", text)
+    return text
+
+
 def extract_local_metadata(raw_text):
     head_lines = [line.strip() for line in raw_text.splitlines()[:30] if line.strip()]
     title = ""
@@ -3666,6 +3683,7 @@ class TxtMagnifier(Gtk.Window):
 
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             self.raw_text = f.read().replace("\r\n", "\n").replace("\r", "\n")
+            self.raw_text = strip_display_markers(self.raw_text)
 
         self.paragraphs = (
             self.raw_text.split("\n") if self.raw_text else ["(빈 파일입니다)"]
@@ -4389,10 +4407,44 @@ def main():
                 sys.exit(0)
             is_temp = True
     elif args.pick or target_file is None:
-        target_file, suggested_name = capture_from_crosshair(allow_net=not args.no_lookup)
-        if not target_file:
-            sys.exit(0)
-        is_temp = True
+        if getattr(args, "pick", False):
+            target_file, suggested_name = capture_from_crosshair(allow_net=not args.no_lookup)
+            if not target_file:
+                sys.exit(0)
+            is_temp = True
+        else:
+            hist = load_history()
+            if hist:
+                last = hist[-1]
+                target_file = last["path"]
+                is_temp = bool(last.get("is_temp", False))
+                suggested_name = last.get("suggested_name") or os.path.basename(target_file)
+            else:
+                dlg = Gtk.FileChooserDialog(
+                    title="TXM — 열 파일 선택",
+                    action=Gtk.FileChooserAction.OPEN,
+                )
+                dlg.add_buttons(
+                    "취소", Gtk.ResponseType.CANCEL,
+                    "화면 캡처 (p)", 100,
+                    "열기", Gtk.ResponseType.OK,
+                )
+                resp = dlg.run()
+                chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+                dlg.destroy()
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                if resp == 100:
+                    target_file, suggested_name = capture_from_crosshair(allow_net=not args.no_lookup)
+                    if not target_file:
+                        sys.exit(0)
+                    is_temp = True
+                elif chosen and os.path.isfile(chosen):
+                    target_file = chosen
+                    is_temp = False
+                    suggested_name = os.path.basename(chosen)
+                else:
+                    sys.exit(0)
 
     win = TxtMagnifier(
         target_file,
