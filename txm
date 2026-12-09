@@ -23,11 +23,16 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Gtk, Gdk, GLib, Pango
 
 BASE_LINES = 5                  # 창 높이 고정 기준 줄 수 (기본 크기에서 정확히 5줄)
-DEFAULT_OVERLAP = 1             # 기본 겹침 줄 수 (1 또는 0)
+DEFAULT_OVERLAP = 0             # 기본 겹침 줄 수 (0 또는 1)
 DEFAULT_FONT_SIZE = 26          # 기본 글자 크기 (pt)
 FONT_STEP = 2                   # +/- 글자 크기 증감 단위 (pt)
 MIN_FONT_SIZE = 12
 MAX_FONT_SIZE = 72
+DEFAULT_OPACITY = 1.0           # 기본 배경 불투명도 (1.0=불투명)
+DEFAULT_TRANSPARENT_OPACITY = 0.75  # t 키 토글 시 기본 반투명 값
+MIN_OPACITY = 0.20
+MAX_OPACITY = 1.00
+OPACITY_STEP = 0.05             # [ / ] 투명도 조절 단위 (5%)
 DEFAULT_CONTENT_WIDTH = 1280    # 기본 가로 폭 (px)
 DEFAULT_CORNER = "tl"           # 기본 위치: 좌상단 (tl, tr, bl, br)
 VERTICAL_MARGIN = 30            # 상·하단 동일 여백 (px)
@@ -73,7 +78,7 @@ ALL_SHORTCUTS_TEXT = (
     "이동: Space/→/↓ 다음 · ←/↑/BS 이전   |   "
     "위치: 1 좌상 · 2 우상 · 3 좌하 · 4 우하   |   "
     "문서: p 새탭 · b 이전 · f 다음 · Tab 전환 · i 상세정보 · r 재검색 · m 기록관리   |   "
-    "기능: h 숨김 · o 겹침 · +/- 크기 · Ctrl+C 복사 · s 저장 · q/Esc 닫기"
+    "기능: h 숨김 · t/[ ] 투명도 · o 겹침 · +/- 크기 · Ctrl+C 복사 · s 저장 · q/Esc 닫기"
 )
 
 FIREFOX_CLASSES = ("firefox", "navigator", "librewolf", "waterfox", "zen", "floorp")
@@ -168,6 +173,37 @@ def delete_file_states(file_keys):
         pass
 
 
+def clamp_opacity(val):
+    try:
+        v = float(val)
+    except Exception:
+        return DEFAULT_OPACITY
+    if v > 1.0:
+        v = v / 100.0
+    return round(max(MIN_OPACITY, min(MAX_OPACITY, v)), 2)
+
+
+def load_ui_prefs():
+    data = load_all_states()
+    prefs = data.get("__prefs__")
+    return prefs if isinstance(prefs, dict) else {}
+
+
+def save_ui_prefs(**kwargs):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        data = load_all_states()
+        prefs = data.get("__prefs__")
+        if not isinstance(prefs, dict):
+            prefs = {}
+        prefs.update(kwargs)
+        data["__prefs__"] = prefs
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
 def load_history():
     try:
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -203,6 +239,31 @@ def save_history(history):
             json.dump(history[-MAX_HISTORY:], f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+LAST_FILE = os.path.expanduser("~/.config/txm_last.json")
+
+
+def save_last_opened(path):
+    try:
+        os.makedirs(os.path.dirname(LAST_FILE), exist_ok=True)
+        with open(LAST_FILE, "w", encoding="utf-8") as f:
+            json.dump({"path": os.path.abspath(os.path.realpath(path))}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def load_last_opened_entry(history):
+    # 마지막으로 읽던 문서가 기록에 남아 있고 파일이 있으면 그 기록 항목을 돌려줌
+    try:
+        with open(LAST_FILE, "r", encoding="utf-8") as f:
+            last_path = (json.load(f) or {}).get("path") or ""
+    except Exception:
+        return None
+    for entry in reversed(history or []):
+        if entry.get("path") == last_path and os.path.isfile(last_path):
+            return entry
+    return None
 
 
 def run_cmd(cmd, timeout=5):
@@ -2802,8 +2863,32 @@ class TxtMagnifier(Gtk.Window):
         corner_arg=DEFAULT_CORNER,
         is_temp=False,
         suggested_name=None,
+        opacity_arg=None,
     ):
         super().__init__(title="TXM Magnifier")
+        self.set_name("txm-main")
+        self._rgba_enabled = False
+        screen = self.get_screen()
+        if screen:
+            visual = screen.get_rgba_visual()
+            if visual and screen.is_composited():
+                self.set_visual(visual)
+                self._rgba_enabled = True
+
+        ui_prefs = load_ui_prefs()
+        saved_op = clamp_opacity(ui_prefs.get("opacity", DEFAULT_OPACITY))
+        saved_tr = clamp_opacity(
+            ui_prefs.get("last_transparent_opacity", DEFAULT_TRANSPARENT_OPACITY)
+        )
+        if saved_tr >= 0.99:
+            saved_tr = DEFAULT_TRANSPARENT_OPACITY
+        self.last_transparent_opacity = saved_tr
+        if opacity_arg is not None:
+            self.opacity = clamp_opacity(opacity_arg)
+            if self.opacity < 0.99:
+                self.last_transparent_opacity = self.opacity
+        else:
+            self.opacity = saved_op
 
         docs_dir = os.path.expanduser("~/Documents")
         self.last_save_dir = (
@@ -3702,7 +3787,7 @@ class TxtMagnifier(Gtk.Window):
         if no_overlap_arg:
             self.overlap = 0
         else:
-            self.overlap = int(saved.get("overlap", self.overlap))
+            self.overlap = int(saved.get("overlap", DEFAULT_OVERLAP))
         initial_offset = 0 if reset_arg else int(saved.get("offset", 0))
 
         # 캐시된 출처 메타데이터 복원 (없으면 1회 백그라운드 검색)
@@ -3713,6 +3798,7 @@ class TxtMagnifier(Gtk.Window):
         ):
             self.book_meta = cached_meta
 
+        save_last_opened(self.file_key)
         self.update_window_title()
         self.apply_css()
         self.rebuild_visual_lines(keep_char_offset=initial_offset)
@@ -3815,20 +3901,43 @@ class TxtMagnifier(Gtk.Window):
             self.flash_status(f"불러옴: {self.get_hover_title_text()}", 1800)
 
     def apply_css(self):
+        bg_alpha = self.opacity
+        if self._rgba_enabled:
+            main_bg = "transparent"
+            frame_bg = f"rgba(255, 255, 255, {bg_alpha:.2f})"
+            box_bg = "transparent"
+            border_alpha = max(0.35, bg_alpha)
+            status_alpha = min(0.96, max(0.72, bg_alpha))
+            text_shadow = "0 0 3px rgba(255, 255, 255, 0.85)" if bg_alpha < 0.80 else "none"
+        else:
+            main_bg = "#ffffff"
+            frame_bg = "#ffffff"
+            box_bg = "#ffffff"
+            border_alpha = 1.0
+            status_alpha = 0.96
+            text_shadow = "none"
+
         css = f"""
         window {{
             background-color: #ffffff;
         }}
+        #txm-main {{
+            background-color: {main_bg};
+            background-image: none;
+        }}
         #popup-frame {{
-            background-color: #ffffff;
-            border: 3px solid #222222;
+            background-color: {frame_bg};
+            background-image: none;
+            border: 3px solid rgba(34, 34, 34, {border_alpha:.2f});
         }}
         #text-box {{
-            background-color: #ffffff;
+            background-color: {box_bg};
+            background-image: none;
             padding: {VERTICAL_MARGIN}px {HORIZONTAL_MARGIN}px;
         }}
         #text-scroller, #text-viewport {{
-            background-color: #ffffff;
+            background-color: {box_bg};
+            background-image: none;
             border: none;
             box-shadow: none;
         }}
@@ -3838,13 +3947,14 @@ class TxtMagnifier(Gtk.Window):
             font-size: {self.font_size}pt;
             font-weight: 400;
             caret-color: transparent;
+            text-shadow: {text_shadow};
         }}
         #mag-text selection {{
             background-color: #b3d4fc;
             color: #000000;
         }}
         #status-bar {{
-            background-color: rgba(255, 255, 255, 0.96);
+            background-color: rgba(255, 255, 255, {status_alpha:.2f});
             border-top: 1px solid #dddddd;
             padding: 5px 16px 6px 16px;
         }}
@@ -3949,6 +4059,8 @@ class TxtMagnifier(Gtk.Window):
         }}
         """
         self.css_provider.load_from_data(css.encode("utf-8"))
+        self.set_opacity(1.0 if self._rgba_enabled else self.opacity)
+        self.queue_draw()
 
     def rebuild_visual_lines(self, keep_char_offset=0):
         font_desc = Pango.FontDescription.from_string(
@@ -4028,10 +4140,11 @@ class TxtMagnifier(Gtk.Window):
         else:
             search_tag = ""
         notice = f"   [{self.flash_msg}]" if self.flash_msg else ""
+        op_text = f" · 배경:{int(round(self.opacity * 100))}%" if self.opacity < 0.995 else ""
         self.status.set_text(
             f"{temp_tag}{self.get_hover_title_text()}{search_tag}  ·  "
             f"{start_line}–{end_line} / {total}줄 "
-            f"({self.font_size}pt · {ov_text} · {CORNER_NAMES[self.corner]}){notice}"
+            f"({self.font_size}pt · {ov_text}{op_text} · {CORNER_NAMES[self.corner]}){notice}"
         )
 
     def sync_status_visibility(self):
@@ -4089,6 +4202,41 @@ class TxtMagnifier(Gtk.Window):
 
         self.refresh_status()
         self.save_state()
+
+    def set_transparency(self, new_opacity):
+        target = clamp_opacity(new_opacity)
+        self.opacity = target
+        if target < 0.99:
+            self.last_transparent_opacity = target
+        save_ui_prefs(
+            opacity=self.opacity,
+            last_transparent_opacity=self.last_transparent_opacity,
+        )
+        self.apply_css()
+        pct = int(round(self.opacity * 100))
+        screen = self.get_screen()
+        comp_note = "" if (screen and screen.is_composited()) else " (컴포지터 필요)"
+        label = f"불투명 (100%){comp_note}" if pct >= 100 else f"투명도: 배경 {pct}%{comp_note}"
+        self.flash_status(label, 1200)
+
+    def toggle_transparency(self):
+        if self.opacity < 0.99:
+            self.set_transparency(1.0)
+        else:
+            target = (
+                self.last_transparent_opacity
+                if self.last_transparent_opacity < 0.99
+                else DEFAULT_TRANSPARENT_OPACITY
+            )
+            self.set_transparency(target)
+
+    def adjust_transparency(self, delta):
+        target = clamp_opacity(round(self.opacity + delta, 2))
+        if abs(target - self.opacity) < 0.001:
+            pct = int(round(self.opacity * 100))
+            self.flash_status(f"투명도: 배경 {pct}%", 900)
+            return
+        self.set_transparency(target)
 
     def change_font_size(self, delta):
         target = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, self.font_size + delta))
@@ -4150,6 +4298,7 @@ class TxtMagnifier(Gtk.Window):
                 self.suggested_name = os.path.basename(saved_dest)
                 self.file_key = os.path.abspath(os.path.realpath(saved_dest))
                 self.is_temp = False
+                save_last_opened(self.file_key)
                 self.update_window_title()
                 if 0 <= self.hist_pos < len(self.history):
                     self.history[self.hist_pos] = {
@@ -4193,6 +4342,11 @@ class TxtMagnifier(Gtk.Window):
         clipboard.store()
         self.flash_status(notice)
 
+    def _auto_hide_after_copy(self):
+        # 클립보드 저장이 끝난 뒤 팝업을 숨김 (txm -t 로 다시 띄움)
+        self.hide_popup()
+        return False
+
     def quit_app(self):
         if self.info_win and self.info_win.get_visible():
             self.info_win.destroy()
@@ -4217,6 +4371,7 @@ class TxtMagnifier(Gtk.Window):
         if ctrl:
             if k in (Gdk.KEY_c, Gdk.KEY_C):
                 self.copy_text()
+                GLib.idle_add(self._auto_hide_after_copy)
                 return True
             if k in (Gdk.KEY_a, Gdk.KEY_A):
                 self.label.select_region(0, -1)
@@ -4290,6 +4445,12 @@ class TxtMagnifier(Gtk.Window):
             self.overlap = 0 if self.overlap else 1
             self.save_state()
             self.flash_status()
+        elif k in (Gdk.KEY_t, Gdk.KEY_T):
+            self.toggle_transparency()
+        elif k == Gdk.KEY_bracketleft:
+            self.adjust_transparency(-OPACITY_STEP)
+        elif k == Gdk.KEY_bracketright:
+            self.adjust_transparency(OPACITY_STEP)
         elif k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
             self.change_font_size(FONT_STEP)
         elif k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
@@ -4310,7 +4471,10 @@ def main():
         "-t", "--toggle", action="store_true", help="실행 중인 팝업 숨기기/다시 띄우기 토글"
     )
     parser.add_argument(
-        "-n", "--no-overlap", action="store_true", help="페이지 전환 시 줄 겹침 없이 실행"
+        "-n", "--no-overlap", action="store_true", help="페이지 전환 시 줄 겹침 없이 실행 (기본값)"
+    )
+    parser.add_argument(
+        "-a", "--opacity", type=float, default=None, help="배경 불투명도 (0.2~1.0 또는 20~100, 예: -a 0.75)"
     )
     parser.add_argument(
         "-L", "--no-lookup", action="store_true", help="자동 도서 제목·저자 웹 검색 비활성화"
@@ -4397,7 +4561,7 @@ def main():
             sys.exit(0)
         hist = load_history()
         if hist:
-            last = hist[-1]
+            last = load_last_opened_entry(hist) or hist[-1]
             target_file = last["path"]
             is_temp = last["is_temp"]
             suggested_name = last["suggested_name"]
@@ -4415,7 +4579,7 @@ def main():
         else:
             hist = load_history()
             if hist:
-                last = hist[-1]
+                last = load_last_opened_entry(hist) or hist[-1]
                 target_file = last["path"]
                 is_temp = bool(last.get("is_temp", False))
                 suggested_name = last.get("suggested_name") or os.path.basename(target_file)
@@ -4455,6 +4619,7 @@ def main():
         corner_arg=args.loc,
         is_temp=is_temp,
         suggested_name=suggested_name,
+        opacity_arg=args.opacity,
     )
     win.show_all()
     win.apply_position()
