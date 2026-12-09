@@ -66,6 +66,7 @@ SOURCE_LABELS = {
     "skipped_short": f"자동 검색 생략 ({MIN_AUTO_LOOKUP_CHARS:,}자 미만 보호)",
     "skipped_flag": "자동 검색 생략 (--no-lookup)",
     "selected": "후보 목록에서 선택 (고정)",
+    "manual": "사용자 직접 입력 (고정)",
     "openlibrary_catalog": "Open Library 키워드 후보",
     "candidates": "후보 목록 (선택 대기)",
     "page": "캡처 페이지 본문 자동 추출",
@@ -2468,14 +2469,16 @@ class InfoDialogWindow(Gtk.Window):
         clipboard.set_text(text, -1)
         clipboard.store()
         self.hint_label.set_text(f"복사됨: {text[:50]}")
+        GLib.idle_add(self.parent._auto_hide_after_copy)
 
     def close_info(self):
         self.destroy()
 
     def on_closed(self, widget):
         self.parent.info_win = None
-        self.parent.present()
-        GLib.idle_add(self.parent.clear_selection)
+        if not self.parent.is_iconified:
+            self.parent.present()
+            GLib.idle_add(self.parent.clear_selection)
 
     def on_key_press(self, widget, event):
         k = event.keyval
@@ -2503,6 +2506,11 @@ class InfoDialogWindow(Gtk.Window):
             return True
         if k in (Gdk.KEY_c, Gdk.KEY_C):
             self.copy_citation()
+            return True
+        if k in (Gdk.KEY_m, Gdk.KEY_M):
+            parent = self.parent
+            self.close_info()
+            GLib.idle_add(lambda: (parent.show_history_window(), False)[1])
             return True
         return True
 
@@ -2817,8 +2825,9 @@ class HistoryDialogWindow(Gtk.Window):
 
     def on_closed(self, widget):
         self.parent.history_win = None
-        self.parent.present()
-        GLib.idle_add(self.parent.clear_selection)
+        if not self.parent.is_iconified:
+            self.parent.present()
+            GLib.idle_add(self.parent.clear_selection)
 
     def on_key_press(self, widget, event):
         k = event.keyval
@@ -2848,6 +2857,11 @@ class HistoryDialogWindow(Gtk.Window):
             return True
         if k in (Gdk.KEY_x, Gdk.KEY_X):
             self.delete_all_others()
+            return True
+        if k in (Gdk.KEY_i, Gdk.KEY_I):
+            parent = self.parent
+            self.close_history()
+            GLib.idle_add(lambda: (parent.show_info_window(), False)[1])
             return True
         return True
 
@@ -3330,10 +3344,10 @@ class TxtMagnifier(Gtk.Window):
         if self.info_win and self.info_win.get_visible():
             self.info_win.destroy()
             self.info_win = None
+            return
         if self.history_win and self.history_win.get_visible():
             self.history_win.destroy()
             self.history_win = None
-            return
         self.hover_bottom = False
         self.sync_status_visibility()
         has_result = bool(
@@ -3599,6 +3613,7 @@ class TxtMagnifier(Gtk.Window):
         return False
 
     def hide_popup(self):
+        self.is_iconified = True
         if self.info_win and self.info_win.get_visible():
             self.info_win.destroy()
             self.info_win = None
@@ -3609,7 +3624,6 @@ class TxtMagnifier(Gtk.Window):
         self.hover_bottom = False
         self.flash_active = False
         self.sync_status_visibility()
-        self.is_iconified = True
         self.set_keep_above(False)
         self.iconify()
 
@@ -4462,7 +4476,7 @@ class TxtMagnifier(Gtk.Window):
 def main():
     parser = argparse.ArgumentParser(description="고정 창 팝업 텍스트 확대기 + 웹 리더 캡처 (~/.local/bin/txm)")
     parser.add_argument(
-        "file", nargs="?", default=None, help="열 텍스트 파일 경로 (생략 시 십자선 창 캡처 실행)"
+        "file", nargs="?", default=None, help="열 텍스트 파일 경로 (생략 시 마지막 읽던 문서 이어 열기)"
     )
     parser.add_argument(
         "-p", "--pick", action="store_true", help="십자선 모드로 브라우저/문서 창 클릭 캡처"
