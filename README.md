@@ -5,8 +5,9 @@ A fixed-size popup that shows a text file or web page a few large lines at a tim
 `txm` opens a borderless, always-on-top window in a screen corner and shows the text
 in large type (26 pt by default), five lines per page. You turn pages with the
 keyboard. The window keeps the same size when you change the font size, so it
-never covers more of the screen than you planned. Your place in each file is
-remembered.
+never covers more of the screen than you planned. You can also make the background
+translucent so your desktop or editor stays visible underneath while keeping the
+text crisp. Your place in each file is remembered.
 
 With no file given, `txm` reopens the last document from your reading history (or
 shows a file chooser if the history is empty). With `-p` (or pressing `p` inside
@@ -22,7 +23,8 @@ bar, uses them to name saved files, and lets you copy a short citation.
 
 `txm`은 화면 모서리에 테두리 없는 항상-위 창을 띄워 글을 큰 글씨(기본 26pt)로
 한 번에 다섯 줄씩 보여 줍니다. 키보드로 넘기며, 글자 크기를 바꿔도 창 크기는
-그대로입니다. 파일마다 읽던 위치를 기억합니다.
+그대로입니다. 배경을 반투명하게 조절해 글자는 선명하게 유지하면서 아래 바탕화면이나
+에디터를 보며 읽을 수도 있습니다. 파일마다 읽던 위치를 기억합니다.
 
 파일을 주지 않으면 읽기 기록의 마지막 문서를 이어 엽니다(기록이 비어 있으면 파일
 선택 창이 열립니다). `-p`로 실행하거나 창 안에서 `p`를 누르면 십자선이 나타나며,
@@ -40,7 +42,8 @@ bar, uses them to name saved files, and lets you copy a short citation.
 - `xdotool`, `xclip` for window capture · 창 캡처용
 - Noto Serif and Noto Serif CJK KR fonts (recommended) · Noto Serif / Noto Serif CJK KR 글꼴 (권장)
 - Optional · 선택: `curl` (fallback for fetching pages · 페이지 가져오기 대체 수단),
-  `xwininfo` and `xprop` (more reliable tab clicks · 탭 클릭 정확도 향상)
+  `xwininfo` and `xprop` (more reliable tab clicks · 탭 클릭 정확도 향상),
+  an X11 compositor such as Xfwm4 compositor (for background-only transparency · 배경만 반투명하게 표시할 때 필요)
 
 Debian/Ubuntu:
 
@@ -63,10 +66,11 @@ txm book.txt          # open a file · 파일 열기
 txm                   # reopen the last document (or choose a file) · 마지막 문서 이어 열기 (기록 없으면 파일 선택)
 txm -p                # crosshair capture · 십자선으로 창 캡처
 txm -t                # hide/show the running popup · 실행 중인 창 숨기기/보이기
+txm -a 0.75 book.txt  # translucent background (0.2-1.0 or 20-100) · 배경 투명도 지정 (0.2~1.0 또는 20~100)
 txm -r book.txt       # start from the top · 처음부터 열기
 txm -l br book.txt    # open in the bottom-right corner · 우하단에 열기
 txm -w 960 book.txt   # 960 px text width · 가로 폭 960px
-txm -n book.txt       # no line overlap between pages · 페이지 겹침 없이
+txm -n book.txt       # no line overlap between pages (default) · 페이지 겹침 없이 (기본값)
 txm -L book.txt       # no automatic web lookups · 자동 웹 검색 끄기
 ```
 
@@ -94,7 +98,9 @@ txm --debug-pick                    # check where a tab click lands · 탭 클�
 | ←, ↑, Backspace | Previous page · 이전 |
 | 1 2 3 4 | Top-left, top-right, bottom-left, bottom-right · 좌상, 우상, 좌하, 우하 |
 | `+` / `-` | Font size, window size fixed · 글자 크기 (창 크기 고정) |
-| `o` | Toggle 1-line overlap · 겹침 켜기/끄기 |
+| `t` | Toggle background transparency (100% / translucent) · 배경 투명도 켜기/끄기 |
+| `[` / `]` | Decrease / increase background opacity by 5% · 배경 투명도 5% 조절 |
+| `o` | Toggle 1-line overlap (off by default) · 겹침 켜기/끄기 (기본 꺼짐) |
 | `p`, Ctrl+P | Capture another window · 새 창 캡처 |
 | `b` / `f` | Previous / next document · 이전/다음 문서 |
 | Tab | Switch to the last document · 직전 문서로 전환 |
@@ -103,7 +109,7 @@ txm --debug-pick                    # check where a tab click lands · 탭 클�
 | Shift+R | Find the book the current passage is quoted from · 현재 구절의 원전 도서 찾기 |
 | `m`, Ctrl+M | Reading history manager · 읽기 기록 관리 |
 | `s`, Ctrl+S | Save as .txt · 저장 |
-| Ctrl+C | Copy selection, or the visible page · 선택 영역 또는 보이는 페이지 복사 |
+| Ctrl+C | Copy selection or visible page, then auto-hide · 선택 영역 또는 보이는 페이지 복사 후 자동 숨김 |
 | Ctrl+A | Select all · 전체 선택 |
 | `h`, Ctrl+H | Hide · 숨기기 |
 | `q`, Esc | Quit · 닫기 |
@@ -124,7 +130,8 @@ the page URL, where the information came from, and your progress in the file.
 | `e` | Edit title and author by hand · 제목·저자 직접 수정 |
 | `b` | Search book databases (for the current passage) · 도서 DB 검색 (현재 구절 기준) |
 | `r` | Look up again (re-read the page for web captures) · 다시 찾기 (웹 캡처는 페이지 재추출) |
-| `c` | Copy a citation · 인용 복사 |
+| `c` | Copy a citation, then auto-hide · 인용 복사 후 자동 숨김 |
+| `m` | Switch to history manager · 읽기 기록 관리로 전환 |
 | Esc, `i`, `q`, Space, Enter | Close · 닫기 |
 
 ### History manager (`m`) · 읽기 기록 관리
@@ -136,6 +143,7 @@ the page URL, where the information came from, and your progress in the file.
 | `d`, Delete, Backspace | Remove from history · 기록에서 삭제 |
 | `t` | Remove all temporary captures · 임시 캡처 모두 정리 |
 | `x` | Remove everything except the current document · 현재 문서 외 모두 정리 |
+| `i` | Switch to source details window · 상세 정보 창으로 전환 |
 | Esc, `m`, `q` | Close · 닫기 |
 
 Removing a local file only removes it from the history; the file itself is kept.
@@ -187,8 +195,9 @@ uses it if it answers.
 
 | Path · 경로 | Contents · 내용 |
 |---|---|
-| `~/.config/txm_state.json` | Position, font size, overlap and source details for each file · 파일별 위치, 글자 크기, 겹침, 출처 정보 |
+| `~/.config/txm_state.json` | Position, font size, overlap, source details and global opacity preference · 파일별 위치, 글자 크기, 겹침, 출처 정보 및 전역 투명도 설정 |
 | `~/.config/txm_history.json` | Last 30 documents · 최근 문서 30개 |
+| `~/.config/txm_last.json` | Last opened document path · 마지막으로 읽던 문서 경로 |
 | `~/.cache/txm_temp/` | Captured pages · 캡처한 페이지 |
 | `~/.cache/txm.sock` | Socket used by `txm -t` · `txm -t`용 소켓 |
 
@@ -198,6 +207,16 @@ uses it if it answers.
   clipboard. Terminal windows are refused so a running command is not interrupted.
   · 캡처는 클릭한 창에 Ctrl+A / Ctrl+C를 보내는 방식이라 클립보드 내용이 바뀝니다.
   실행 중인 명령이 끊기지 않도록 터미널 창은 거부합니다.
+- Copying with `Ctrl+C` (or `c` in the details window) automatically hides the
+  popup so you can paste immediately into another app; run `txm -t` to bring it back.
+  · `Ctrl+C`(또는 상세 정보 창의 `c`)로 복사하면 다른 앱에 바로 붙여넣을 수 있도록
+  팝업이 자동으로 숨겨지며, `txm -t`로 다시 띄울 수 있습니다.
+- Background transparency (`t`, `[` / `]`, `-a`) keeps text opaque when an X11
+  compositor is active (in Xubuntu: Settings → Window Manager Tweaks → Compositor)
+  and is saved across sessions.
+  · 배경 투명도(`t`, `[` / `]`, `-a`)는 X11 합성기가 켜져 있을 때(Xubuntu:
+  설정 → 창 관리자 기능 조정 → 합성기) 글자를 선명하게 유지한 채 배경만 반투명하게
+  표시하며, 설정은 재실행 후에도 유지됩니다.
 - Inline CSS class markers such as `[.small-caps]` or `[.article__paragraph--cap]`
   are stripped from display and copy on load; the original file on disk is not modified.
   · `[.small-caps]`, `[.article__paragraph--cap]` 같은 인라인 CSS 클래스 마커는
